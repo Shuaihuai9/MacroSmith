@@ -31,7 +31,7 @@ from typing import Any, Callable, Optional
 
 from pynput import keyboard
 
-from core.hotkey_hook import KeyboardHook, hook_supported
+from core.platform import get_backend
 
 log = logging.getLogger(__name__)
 
@@ -98,6 +98,15 @@ def parse_key(token: str) -> Any:
     return None
 
 
+def hook_supported() -> bool:
+    """当前平台能否独占热键（Windows 走低级键盘钩子）。
+
+    单独留一个模块级函数，是为了让测试与自检可以打桩
+    ``core.hotkey_manager.hook_supported``，不必真的去装系统钩子。
+    """
+    return bool(get_backend().hotkey_supported())
+
+
 @dataclass
 class HotkeyBinding:
     """一条热键绑定。"""
@@ -141,7 +150,7 @@ class HotkeyManager:
         self._keymap: dict[Any, str] = {}       # 解析后的按键 -> 动作名
         self._vkmap: dict[int, str] = {}        # 虚拟键码 -> 动作名（独占模式用）
         self._listener: Optional[keyboard.Listener] = None
-        self._hook: Optional[KeyboardHook] = None
+        self._hook: Optional[Any] = None
         self._running = False
         self._last_error: str = ""
         self._exclusive = bool(exclusive)
@@ -302,15 +311,16 @@ class HotkeyManager:
             return False
 
     def _start_exclusive(self) -> bool:
-        """独占模式：Win32 低级键盘钩子，命中热键时吞掉事件。"""
+        """独占模式：平台钩子，命中热键时吞掉事件（Windows 走 WH_KEYBOARD_LL）。"""
+        backend = get_backend()
         if not hook_supported():
-            self._last_error = "当前系统不支持热键独占（仅 Windows）"
+            self._last_error = "当前系统不支持热键独占"
             log.warning(self._last_error)
             return False
-        hook = KeyboardHook(on_hotkey=self._on_hook_hotkey,
-                            should_block=self._should_block_vk)
+        hook = backend.hotkey_factory(on_hotkey=self._on_hook_hotkey,
+                                      should_block=self._should_block_vk)
         if not hook.start():
-            self._last_error = hook.last_error or "键盘钩子安装失败"
+            self._last_error = getattr(hook, "last_error", "") or "键盘钩子安装失败"
             log.error("热键独占模式启动失败：%s", self._last_error)
             hook.stop()
             return False
@@ -438,18 +448,31 @@ def key_to_vk(token: str) -> Optional[int]:
     # KeyCode 形态：直接取 vk
     vk = getattr(key, "vk", None)
     if isinstance(vk, int):
-        return vk
+        return _canonical_vk(vk)
     # Key 枚举形态：value 是 KeyCode
     value = getattr(key, "value", None)
     value_vk = getattr(value, "vk", None)
     if isinstance(value_vk, int):
-        return value_vk
+        return _canonical_vk(value_vk)
     if isinstance(value, int):
-        return value
+        return _canonical_vk(value)
     char = getattr(value, "char", None) or getattr(key, "char", None)
     if isinstance(char, str) and char:
         return _CHAR_TO_VK.get(char.lower()) or _CHAR_TO_VK.get(char.upper())
     return None
+
+
+def _canonical_vk(vk: int) -> int:
+    """本机原生键码 -> 规范 VK（Windows 恒等；macOS 查 CGKeyCode 表）。
+
+    独占钩子回调里拿到的是**规范 VK**（见 :class:`core.platform.base.Keys`），
+    绑定表必须用同一套数字，否则 macOS 上热键永远匹配不上。
+    """
+    try:
+        mapped = get_backend().keys.to_canonical(vk)
+    except Exception:  # pragma: no cover - 平台层不可用时退化为原值
+        mapped = None
+    return mapped if isinstance(mapped, int) else vk
 
 
 #: 部分字符键 -> 虚拟键码（用于 space / enter 等别名字符）

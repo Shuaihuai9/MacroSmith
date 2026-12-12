@@ -404,17 +404,51 @@ def _button_name(button: Any) -> str:
     return str(name) if name else "unknown"
 
 
+def _to_canonical(vk: Optional[int]) -> Optional[int]:
+    """本机原生键码 -> 脚本里的规范 VK（Windows 上是恒等映射）。
+
+    pynput 在 macOS 上给的 ``key.vk`` 是 ``CGKeyCode``，与 Windows VK 完全是
+    两套数字。若原样存进脚本，同一份脚本换平台就会敲出错键，所以录制时在
+    边界上归一化一次。映射不出来的键保持原样（总比丢掉强）。
+    """
+    if not isinstance(vk, int):
+        return vk
+    try:
+        from core.platform import get_backend
+
+        mapped = get_backend().keys.to_canonical(vk)
+    except Exception:  # pragma: no cover - 平台层不可用时退化为原值
+        mapped = None
+    return mapped if isinstance(mapped, int) else vk
+
+
+def _to_native(vk: Optional[int]) -> Optional[int]:
+    """脚本里的规范 VK -> 本机原生键码（回放前用）。"""
+    if not isinstance(vk, int):
+        return vk
+    try:
+        from core.platform import get_backend
+
+        mapped = get_backend().keys.to_native(vk)
+    except Exception:  # pragma: no cover - 平台层不可用时退化为原值
+        mapped = None
+    return mapped if isinstance(mapped, int) else vk
+
+
 def key_to_token(key: Any) -> tuple[str, Optional[int]]:
     """把 pynput 的按键对象转成可 JSON 化的 ``(key, vk)``。
 
     - 普通字符键：``key = "vk:65"``，字符另存于 ``char``（本函数只返回 vk 标识）
     - 特殊键（F1..F12、方向键等）：``key = "vk:112"``
     - 无 vk 的字符键：``key = "char:a"``
+
+    返回的 ``vk`` 已归一化成**规范 VK**（Windows 键码）。
     """
     vk = getattr(key, "vk", None)
     char = getattr(key, "char", None)
     if isinstance(vk, int):
-        return f"vk:{vk}", vk
+        canonical = _to_canonical(vk)
+        return f"vk:{canonical}", canonical
     if isinstance(char, str) and char:
         return f"char:{char}", None
     name = getattr(key, "name", None) or str(key)
@@ -428,13 +462,13 @@ def token_to_key(token: str, vk: Optional[int] = None) -> Any:
     if token.startswith("char:"):
         char = token[5:]
         if vk is not None:
-            return keyboard.KeyCode.from_vk(int(vk))
+            return keyboard.KeyCode.from_vk(int(_to_native(int(vk))))
         return keyboard.KeyCode.from_char(char)
     if isinstance(vk, int):
-        return keyboard.KeyCode.from_vk(int(vk))
+        return keyboard.KeyCode.from_vk(int(_to_native(int(vk))))
     if token.startswith("vk:"):
         try:
-            return keyboard.KeyCode.from_vk(int(token[3:]))
+            return keyboard.KeyCode.from_vk(int(_to_native(int(token[3:]))))
         except ValueError:
             pass
     # 特殊键名（"f9"、"page_down" 等）优先转成 keyboard.Key 枚举

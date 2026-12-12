@@ -1,0 +1,4 @@
+# macOS 构建/启动脚本必须保持 LF：Windows 上 core.autocrlf 会把工作区
+# 转成 CRLF，拿到 Mac 上执行会直接报 "bad interpreter: /bin/bash^M"。
+*.sh      text eol=lf
+*.command text eol=lf

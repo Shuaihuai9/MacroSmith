@@ -28,7 +28,7 @@ import shutil
 from pathlib import Path
 from typing import Any, Optional
 
-from utils.win_utils import app_data_dir, is_frozen, project_root
+from utils.win_utils import is_frozen, project_root
 from core.hotkey_sets import (HotkeySet, STANDARD_HOTKEYS, find_set,
                               list_sets, sanitize_bindings, save_set,
                               suggest_name)
@@ -160,9 +160,11 @@ class Config:
     # ------------------------------------------------------------------
     @staticmethod
     def default_path() -> Path:
-        """决定配置文件位置：打包后放 %APPDATA%，开发阶段放项目根目录。"""
+        """决定配置文件位置：打包后放用户数据目录，开发阶段放项目根目录。"""
         if is_frozen():
-            return app_data_dir() / "config.json"
+            from core.platform import get_backend
+
+            return get_backend().shell.data_dir() / "config.json"
         return project_root() / "config.json"
 
     @property
@@ -415,15 +417,15 @@ class Config:
 
     def quick_password(self, slot: str) -> str:
         """读出某个密码槽的**明文**（自动解密）。"""
-        from core.quick_input import unprotect
+        from core.platform import get_backend
 
-        return unprotect(self.get(f"quick_input.{slot}", ""))
+        return get_backend().secret.unprotect(self.get(f"quick_input.{slot}", ""))
 
     def set_quick_password(self, slot: str, text: str) -> None:
         """写入某个密码槽（自动加密后落盘）。"""
-        from core.quick_input import protect
+        from core.platform import get_backend
 
-        self.set(f"quick_input.{slot}", protect(text))
+        self.set(f"quick_input.{slot}", get_backend().secret.protect(text))
 
     def upgrade_quick_passwords(self) -> int:
         """把旧密文（``enc1:``，无附加熵）重新加密成 ``enc2:``。
@@ -435,19 +437,20 @@ class Config:
 
         返回升级的条数（调用方决定要不要立刻 ``save()``）。
         """
-        from core.quick_input import needs_upgrade, protect, unprotect
+        from core.platform import get_backend
 
+        secret = get_backend().secret
         upgraded = 0
         for slot in QUICK_PASSWORD_SLOTS:
             raw = self.get(f"quick_input.{slot}", "")
-            if not needs_upgrade(raw):
+            if not secret.needs_upgrade(raw):
                 continue
-            plain = unprotect(raw)
+            plain = secret.unprotect(raw)
             if not plain:
                 # 解密失败的就不动它：重写成空会把用户的密码彻底弄丢
                 log.warning("密码槽 %s 的旧密文解不开，保持原样", slot)
                 continue
-            self.set(f"quick_input.{slot}", protect(plain))
+            self.set(f"quick_input.{slot}", secret.protect(plain))
             upgraded += 1
         if upgraded:
             log.info("已把 %d 个密码槽升级为带附加熵的加密格式（enc2）", upgraded)
@@ -508,9 +511,10 @@ class Config:
         return ensure_dir(resolve_scripts(self.base_dir, self.get("scripts_dir")))
 
     def log_dir(self) -> Path:
+        from core.platform import get_backend
         from utils.win_utils import ensure_dir
 
-        return ensure_dir(app_data_dir() / "logs")
+        return ensure_dir(get_backend().shell.data_dir() / "logs")
 
     # ------------------------------------------------------------------
     # 内部

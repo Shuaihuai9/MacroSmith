@@ -26,16 +26,17 @@ LOG_FORMAT = "%(asctime)s [%(levelname)s] %(name)s: %(message)s"
 
 
 def setup_logging() -> Path:
-    """配置日志：控制台 + %APPDATA%\\MacroSmith\\logs\\macrosmith.log。
+    """配置日志：控制台 + 用户数据目录下的 logs/macrosmith.log。
 
     ``--debug`` 时把级别降到 ``DEBUG``：低级键盘钩子会**逐键**记一条
     （``core.hotkey_hook`` 的 ``log.debug``），这是排查「按了热键没反应」
     时唯一能区分「钩子没收到」和「钩子收到但没匹配」的证据。平时不开，
     否则正常打字一分钟就能刷几百行。
     """
-    from utils.win_utils import app_data_dir, ensure_dir
+    from core.platform import get_backend
+    from utils.win_utils import ensure_dir
 
-    log_dir = ensure_dir(app_data_dir() / "logs")
+    log_dir = ensure_dir(get_backend().shell.data_dir() / "logs")
     log_file = log_dir / "macrosmith.log"
     level = logging.DEBUG if "--debug" in sys.argv[1:] else logging.INFO
 
@@ -87,9 +88,13 @@ def relaunch_as_admin() -> bool:
     打包版由 ``--windows-uac-admin`` 清单保证提权，这里兜底开发版以及
     清单失效的环境。``--check`` 模式不重启，避免自检直接返回空结果。
     """
-    from utils.win_utils import is_admin, is_frozen
+    from utils.win_utils import is_frozen
 
-    if is_admin() or "--check" in sys.argv[1:]:
+    from core.platform import get_backend
+
+    if not get_backend().caps.elevation_check:
+        return False
+    if get_backend().shell.is_admin() or "--check" in sys.argv[1:]:
         return False
     # 哨兵：避免极端环境下子进程仍未提权导致的反复重启死循环
     if os.environ.get("MACROSMITH_ELEVATED") == "1":
@@ -117,9 +122,10 @@ def main() -> int:
     if relaunch_as_admin():
         return 0
     # DPI 感知必须在 Qt 初始化之前设置
-    from utils.win_utils import acquire_single_instance, enable_dpi_awareness
+    from core.platform import get_backend
 
-    enable_dpi_awareness()
+    backend = get_backend()
+    backend.shell.enable_dpi_awareness()
     log_file = setup_logging()
     log = logging.getLogger("macrosmith")
     log.info("MacroSmith 启动，Python %s，日志：%s", sys.version.split()[0], log_file)
@@ -134,7 +140,7 @@ def main() -> int:
     except Exception:  # pragma: no cover - 诊断信息不该影响启动
         log.debug("读取进程权限失败", exc_info=True)
 
-    if not acquire_single_instance():
+    if not backend.shell.acquire_single_instance():
         from PySide6.QtWidgets import QApplication, QMessageBox
 
         app = QApplication(sys.argv)
@@ -166,7 +172,7 @@ def main() -> int:
     from core.config import Config
     from ui import styles
     from ui.main_window import MainWindow
-    from utils.win_utils import (app_data_dir, ensure_cjk_font, is_frozen,
+    from utils.win_utils import (ensure_cjk_font, is_frozen,
                                  load_app_icon, project_root)
 
     # 某些环境（offscreen / 精简系统 / 打包后）Qt 枚举不到系统字体，

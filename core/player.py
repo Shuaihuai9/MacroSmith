@@ -26,9 +26,8 @@ from typing import Any, Callable, Optional, Sequence
 from pynput import keyboard, mouse
 
 from core import event_parser as ep
-from core import win_input
 from core.event_parser import Step
-from utils.win_utils import clamp_to_virtual_screen
+from core.platform import get_backend
 
 log = logging.getLogger(__name__)
 
@@ -310,7 +309,7 @@ class MacroPlayer:
     # 控制器（延迟创建，便于测试时替换）
     # ==================================================================
     def _mouse_ctl(self) -> mouse.Controller:
-        """取鼠标控制器（移动走 SendInput，见 :mod:`core.win_input`）。
+        """取鼠标控制器（移动走平台注入，Windows 下是 SendInput）。
 
         注意：这里刻意不用 pynput 默认的 ``mouse.Controller()`` ——
         它的 ``position`` setter 内部是 ``SetCursorPos``，绕过 Windows
@@ -318,7 +317,7 @@ class MacroPlayer:
         资源管理器）的菜单悬停收不到任何有效输入。
         """
         if self._mouse is None:
-            self._mouse = win_input.make_sendinput_mouse()
+            self._mouse = get_backend().injector.mouse_controller()
         return self._mouse
 
     def _keyboard_ctl(self) -> keyboard.Controller:
@@ -845,7 +844,7 @@ class MacroPlayer:
 
     def _dispatch_move(self, x: int, y: int) -> None:
         """移动光标。越界坐标会被钳制到虚拟桌面范围内（避免“看起来没动作”）。"""
-        safe_x, safe_y, changed = clamp_to_virtual_screen(x, y)
+        safe_x, safe_y, changed = get_backend().screen.clamp(x, y)
         if changed and not self._coord_warned:
             self._coord_warned = True
             log.warning("坐标 (%s, %s) 超出当前屏幕范围，已钳制到 (%s, %s)；"

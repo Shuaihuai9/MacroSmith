@@ -28,13 +28,13 @@ from PySide6.QtWidgets import (QComboBox, QFileDialog, QHBoxLayout,
 
 from core import event_parser as ep
 from core import quick_input as qi
-from core import win_input
 from core.config import (Config, DEFAULT_HOTKEYS, HOTKEY_LABELS,
                          QUICK_HOTKEY_ACTIONS, QUICK_HOTKEY_LABELS,
                          QUICK_PASSWORD_SLOTS)
 from core.hotkey_manager import HotkeyManager, display_name, key_to_vk, parse_key
 from core.hotkey_sets import delete_set, find_set, suggest_name, USER_PREFIX
 from core.player import MODE_STEP, MODE_TIMED, MacroPlayer
+from core.platform import get_backend
 from core.recorder import DEFAULT_IGNORED_KEYS, Recorder
 from core.poll_recorder import PollRecorder
 from ui import icons, styles
@@ -213,6 +213,10 @@ class MainWindow(WindowShell):
         self._record_timer = QTimer(self)
         self._record_timer.setInterval(200)
         self._record_timer.timeout.connect(self._on_record_tick)
+
+        # 系统权限自检：macOS 缺「辅助功能」授权时把用户领到系统设置。
+        # Windows 上没有这一层（missing_permissions 恒为空），因此这一步无副作用。
+        QTimer.singleShot(0, self._check_permissions)
 
     # ==================================================================
     # 界面搭建
@@ -696,11 +700,21 @@ class MainWindow(WindowShell):
 
     def _warn_hotkey_failure(self, names: str) -> None:
         exclusive = self.config.hotkey_exclusive
-        extra = (
-            "\n\n当前已开启「热键独占模式」。若独占失败，"
-            "可尝试以管理员身份运行本程序，或在设置页关闭独占模式。"
-            if exclusive else ""
-        )
+        try:
+            missing = tuple(get_backend().shell.missing_permissions())
+        except Exception:  # pragma: no cover
+            missing = ()
+        if missing:
+            # macOS：热键装不上十有八九是没给「辅助功能」授权，别让用户去猜
+            extra = (f"\n\n当前缺少「{'、'.join(missing)}」授权：请到"
+                     "「系统设置 → 隐私与安全性 → 辅助功能」勾选本程序后重启。")
+        elif exclusive:
+            extra = (
+                "\n\n当前已开启「热键独占模式」。若独占失败，"
+                "可尝试以管理员身份运行本程序，或在设置页关闭独占模式。"
+            )
+        else:
+            extra = ""
         QMessageBox.warning(
             self,
             "热键注册失败",
@@ -709,6 +723,46 @@ class MainWindow(WindowShell):
             "请进入“设置”页把失败的热键改成其它按键后保存。" + extra,
         )
         self._show_page(PAGE_SETTINGS)
+
+    def _check_permissions(self) -> None:
+        """检查系统权限；缺什么就把用户领到系统设置（目前只有 macOS 用到）。
+
+        为什么要在启动时做：macOS 没有「辅助功能」授权时，事件注入与
+        ``CGEventTap`` 会**静默失效**——用户只会看到「回放没反应、热键不响应」，
+        日志里也只有一条失败，不给引导的话完全无从下手。
+        """
+        backend = get_backend()
+        try:
+            missing = tuple(backend.shell.missing_permissions())
+        except Exception:  # pragma: no cover - 平台层异常不该影响启动
+            log.debug("读取系统权限失败", exc_info=True)
+            return
+        if not missing:
+            return
+        names = "、".join(missing)
+        log.warning("缺少系统权限：%s（热键与回放都不会生效）", names)
+        # 先让系统自己弹一次授权提示（同一程序只会弹一次，之后靠下面的按钮）
+        try:
+            backend.shell.request_permissions()
+        except Exception:  # pragma: no cover - 提示失败不影响下面的引导
+            log.debug("请求系统权限失败", exc_info=True)
+        self._set_message(
+            f"缺少「{names}」授权：热键与回放都不会生效，请到系统设置里勾选本程序。")
+        box = QMessageBox(self)
+        box.setWindowTitle("需要系统授权")
+        box.setIcon(QMessageBox.Warning)
+        box.setText(f"宏匠需要「{names}」授权才能工作。")
+        box.setInformativeText(
+            "全局热键、录制与回放都依赖它。\n"
+            "打开系统设置勾选本程序后，请重启宏匠使其生效。")
+        open_btn = box.addButton("打开系统设置", QMessageBox.AcceptRole)
+        box.addButton("稍后再说", QMessageBox.RejectRole)
+        box.exec()
+        if box.clickedButton() is open_btn:
+            try:
+                backend.shell.open_permission_settings()
+            except Exception:  # pragma: no cover
+                log.debug("打开系统设置失败", exc_info=True)
 
     def _on_hotkey_action(self, action: str) -> None:
         """热键动作分发（已在主线程执行）。
@@ -839,7 +893,7 @@ class MainWindow(WindowShell):
 
         if action == "quick_paste":
             source = "剪贴板"
-            text = qi.read_clipboard_text()
+            text = get_backend().clipboard.read_text()
             if not text:
                 self._set_message(
                     "剪贴板里没有可敲入的文本（可能是图片/文件，或"
@@ -882,17 +936,21 @@ class MainWindow(WindowShell):
                                   State.REPLAYING, State.PAUSED)
 
         def work() -> None:
+            backend = get_backend()
             # 打之前先把目标记下来：投不进去时最先要回答的问题就是
             # 「到底往哪个窗口打的」——焦点跑到自己窗口/终端上是最常见的乌龙，
-            # 而这在状态栏里看不出来，只能看日志。
-            try:
-                from core import direct_input
+            # 而这在状态栏里看不出来，只能看日志。窗口句柄是 Windows 概念，
+            # 没有这个通道的平台（macOS）直接跳过。
+            target = 0
+            if backend.caps.message_input:
+                try:
+                    from core import direct_input
 
-                target = direct_input.focus_window()
-                log.info("快捷输入目标：hwnd=%s class=%r 通道=%s",
-                         target, direct_input.class_name(target), method)
-            except Exception:  # pragma: no cover - 诊断信息不影响打字
-                log.debug("记录快捷输入目标失败", exc_info=True)
+                    target = direct_input.focus_window()
+                    log.info("快捷输入目标：hwnd=%s class=%r 通道=%s",
+                             target, direct_input.class_name(target), method)
+                except Exception:  # pragma: no cover - 诊断信息不影响打字
+                    log.debug("记录快捷输入目标失败", exc_info=True)
 
             # 先补一次左键单击：QQ / 腾讯微云 / WeGame 的登录框是页面内输入框
             # （CEF/Electron 自绘），只有收到真实鼠标按下才把键盘焦点交给页面里
@@ -901,11 +959,14 @@ class MainWindow(WindowShell):
             # （参考工具也是这个规矩）。关掉这个开关就退回「纯键盘」。
             if click_first:
                 try:
-                    if win_input.cursor_in_window(target):
-                        clicked = win_input.click_left()
+                    # 有「指针是否在目标窗口内」这条能力时才做前置判断；
+                    # 没有窗口句柄的平台（macOS）直接按用户放好的指针点一下。
+                    if (not backend.caps.cursor_in_window
+                            or backend.screen.cursor_in_window(target)):
+                        clicked = backend.injector.click()
                         log.info("快捷输入：先点一下左键（%s），指针位置 %s",
                                  "已发出" if clicked else "发送失败",
-                                 win_input.get_cursor_pos())
+                                 backend.screen.cursor_pos())
                         time.sleep(0.05)   # 给页面一点时间响应 mousedown
                     else:
                         # 指针不在目标窗口里：那一下会把焦点抢到别处，宁可不点。
@@ -913,8 +974,8 @@ class MainWindow(WindowShell):
                         # 「跳过补点击」还是不知道是用户手移开了还是判定算错了。
                         log.info("快捷输入：指针 %s 不在目标窗口 %s 内，跳过补点击"
                                  "（页面内输入框需要把指针放到输入框上）",
-                                 win_input.get_cursor_pos(),
-                                 win_input.window_rect(target))
+                                 backend.screen.cursor_pos(),
+                                 backend.screen.window_rect(target))
                 except Exception:  # pragma: no cover - 点击失败不该拦住打字
                     log.debug("补点击失败", exc_info=True)
 
@@ -932,7 +993,7 @@ class MainWindow(WindowShell):
                 # 目标以管理员身份运行而本程序没有）或目标完全不吃消息
                 # （纯 DirectInput 引擎）。别让用户以为敲成功了。
                 hint = ("请用「以管理员身份运行」启动宏匠后重试"
-                        if not win_input.is_elevated() else
+                        if not backend.shell.is_admin() else
                         "目标程序的权限比宏匠高，任何模拟输入都进不去")
                 self.sig_quick_done.emit(
                     f"{source}没能送进去：字符注入、物理按键、扫描码、窗口消息"
@@ -1108,7 +1169,9 @@ class MainWindow(WindowShell):
             vk = key_to_vk(token) if token else None
             if isinstance(vk, int):
                 self.recorder.ignored_keys.add(f"vk:{vk}")
-        if not self.poll_recorder.start(
+        # 兼容轮询通道是 Windows 专有的（GetAsyncKeyState 轮询），
+        # 其它平台没有对应实现，能力表里 poll_recording 为 False。
+        if get_backend().caps.poll_recording and not self.poll_recorder.start(
                 t0=self.recorder.t0,
                 stop_vk=stop_vk,
                 pause_vk=pause_vk,
@@ -1243,7 +1306,7 @@ class MainWindow(WindowShell):
             total = self.recorder.event_count + self.poll_recorder.event_count
             verb = "续录" if self._append_mode else "录制"
             text = f"正在{verb}… 本次已录 {elapsed:.1f} 秒 / {total} 条事件"
-            if not is_admin():
+            if get_backend().caps.elevation_check and not is_admin():
                 text += "（未以管理员运行：腾讯系界面可能录不到按键，请用管理员身份启动）"
             self.message_label.setText(text)
             self.event_count_label.setText(f"事件 {total} 条")
@@ -2719,9 +2782,7 @@ class MainWindow(WindowShell):
             if step and not config.get("sound.step_enabled", True):
                 return
         try:
-            from core import sound
-
-            sound.play(cue)
+            get_backend().audio.play(cue)
         except Exception:  # pragma: no cover - 提示音不该影响主流程
             log.debug("播放提示音失败", exc_info=True)
 
@@ -3083,8 +3144,6 @@ class MainWindow(WindowShell):
         （1000x700）；调整过则 ``window.width`` / ``window.height``
         已在 :meth:`_save_window_geometry` 里写进 config.json，这里直接沿用。
         """
-        from utils.win_utils import primary_screen_size
-
         default_w = self.DEFAULT_WIDTH
         default_h = self.DEFAULT_HEIGHT
         width = int(self.config.get("window.width", default_w) or default_w)
@@ -3095,7 +3154,7 @@ class MainWindow(WindowShell):
 
         x = self.config.get("window.x")
         y = self.config.get("window.y")
-        screen_w, screen_h = primary_screen_size()
+        screen_w, screen_h = get_backend().screen.primary_size()
         if isinstance(x, int) and isinstance(y, int):
             # 位置越界（例如换过显示器）时回退到居中
             if -50 <= x <= screen_w - 100 and -20 <= y <= screen_h - 100:
@@ -3119,9 +3178,7 @@ class MainWindow(WindowShell):
             self.resize(width, height)
 
     def _center_on_screen(self) -> None:
-        from utils.win_utils import primary_screen_size
-
-        screen_w, screen_h = primary_screen_size()
+        screen_w, screen_h = get_backend().screen.primary_size()
         self.move(max(0, (screen_w - self.width()) // 2), max(0, (screen_h - self.height()) // 2))
 
     def _save_window_geometry(self) -> None:

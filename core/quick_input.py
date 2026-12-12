@@ -70,8 +70,7 @@ import time
 from ctypes import wintypes
 from typing import Callable, Optional, Sequence
 
-from core.win_input import (injection_delivered, send_char, send_key,
-                            send_key_scancode, send_physical_key)
+from core.platform import get_backend
 
 log = logging.getLogger(__name__)
 
@@ -217,13 +216,43 @@ def _notify(report: Optional[Callable[[str], None]], channel: str) -> None:
         log.debug("report 回调异常", exc_info=True)
 
 
-#: 每条注入通道对应的下发函数（``auto`` 会自己先选一条再取）
+#: 每条注入通道对应的下发函数（``auto`` 会自己先选一条再取）。
+#:
+#: 全部走平台层：Windows 落到 ``SendInput``，macOS 落到 ``CGEventPost``。
+#: 平台层内部按**规范 VK**（Windows 键码）处理，所以下面这些字符表不需要
+#: 为 macOS 再写一份。
+def _send_unicode(payload: object, up: bool) -> bool:
+    return get_backend().injector.char(payload, up=up)
+
+
+def _send_physical(payload: object, up: bool) -> bool:
+    return get_backend().injector.key_physical(int(payload), up=up)
+
+
+def _send_scancode(payload: object, up: bool) -> bool:
+    return get_backend().injector.key_scancode(int(payload), up=up)
+
+
+def _send_vk(payload: object, up: bool) -> bool:
+    return get_backend().injector.key(int(payload), up=up)
+
+
 _SENDERS: dict[str, Callable[[object, bool], bool]] = {
-    "unicode": send_char,
-    "physical": send_physical_key,
-    "simulate": send_key_scancode,
-    "vk": send_key,
+    "unicode": _send_unicode,
+    "physical": _send_physical,
+    "simulate": _send_scancode,
+    "vk": _send_vk,
 }
+
+
+def injection_delivered(*, scancode: bool = False) -> bool:
+    """探活：刚注入的按键是否真的进了系统（平台层实现）。
+
+    单独留一个模块级函数：``auto`` 的选路要靠它，测试与自检也把它当打桩点
+    （不必真的去碰键盘）。实现本身在 :class:`core.platform.base.Injector`，
+    Windows 走按键回读，macOS 走「辅助功能授权 + 安全输入状态」判断。
+    """
+    return get_backend().injector.delivered(scancode=scancode)
 
 
 def _pick_auto_channel() -> str:
@@ -265,6 +294,11 @@ def _type_via_messages(text: object, *, delay_ms: int,
                        should_stop: Optional[Callable[[], bool]],
                        report: Optional[Callable[[str], None]]) -> int:
     """窗口消息通道（不经过输入栈）。"""
+    if not get_backend().caps.message_input:
+        # macOS 没有「直接往控件塞文本」的通道，如实上报失败而不是假装敲了
+        log.info("当前平台没有窗口消息通道，跳过")
+        _notify(report, "message-failed")
+        return 0
     from core import direct_input
 
     typed = direct_input.type_text(
@@ -346,14 +380,15 @@ def type_text(text: object, *, delay_ms: int = DEFAULT_DELAY_MS,
                 ok = send(payload, up)
                 # 首个字符的第一次按下就被拒：输入栈被整体封了，改走窗口消息。
                 # 只看第一组：中途失败更可能是注入被临时打断，不该整段重来。
-                if auto and ok is False and index == 0 and order == 0:
+                if (auto and ok is False and index == 0 and order == 0
+                        and get_backend().caps.message_input):
                     log.info("SendInput 被系统拒绝（输入被拦截），改走窗口消息通道")
                     return _type_via_messages(
                         text, delay_ms=delay_ms, sleep=wait,
                         should_stop=should_stop, report=report)
         except Exception:  # pragma: no cover - 注入被拦截时不让线程炸掉
             log.warning("快捷输入在第 %d 个字符处中断", index + 1, exc_info=True)
-            if auto and index == 0:
+            if auto and index == 0 and get_backend().caps.message_input:
                 return _type_via_messages(
                     text, delay_ms=delay_ms, sleep=wait,
                     should_stop=should_stop, report=report)
@@ -600,11 +635,15 @@ def unprotect(value: object) -> str:
 # ---------------------------------------------------------------------------
 # 组合：按「快捷输入」的一次触发
 # ---------------------------------------------------------------------------
-def build_text(source: str, *, clipboard: Callable[[], str] = read_clipboard_text,
+def build_text(source: str, *, clipboard: Optional[Callable[[], str]] = None,
                password: str = "") -> str:
-    """算出这次要敲的文本：``clipboard`` 取剪贴板，``password`` 用给定密码。"""
+    """算出这次要敲的文本：``clipboard`` 取剪贴板，``password`` 用给定密码。
+
+    ``clipboard`` 不给时走平台层（Windows 是 Win32 剪贴板，macOS 是 pbpaste）。
+    """
     if source == "clipboard":
-        return clipboard()
+        reader = clipboard or (lambda: get_backend().clipboard.read_text())
+        return reader()
     return str(password or "")
 
 
