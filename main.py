@@ -116,6 +116,30 @@ def relaunch_as_admin() -> bool:
     return int(result) > 32
 
 
+def _install_qt_translator(app) -> bool:
+    """装上 Qt 自带的中文翻译，让**标准按钮**与原生控件也说中文。
+
+    不装的话 ``QMessageBox.Yes/No``、``QDialogButtonBox.Ok/Cancel`` 会显示
+    英文（用户截图里的 Yes / No 就是这么来的）。各处的 ``ask_question``
+    与手写按钮是第二道保险：打包后 translations 目录缺失时仍能显示中文。
+
+    返回是否真的装上了；装不上只影响个别原生控件，不影响功能。
+    """
+    try:
+        from PySide6.QtCore import QLibraryInfo, QLocale, QTranslator
+
+        translator = QTranslator(app)   # 挂 parent，避免被 GC 掉
+        path = QLibraryInfo.path(QLibraryInfo.TranslationsPath)
+        if translator.load(QLocale("zh_CN"), "qtbase", "_", path):
+            app.installTranslator(translator)
+            return True
+        logging.getLogger("macrosmith").warning(
+            "Qt 中文翻译未找到（%s），标准按钮可能显示英文", path)
+    except Exception:  # pragma: no cover - 翻译缺失不能拖垮启动
+        logging.getLogger("macrosmith").debug("安装 Qt 翻译失败", exc_info=True)
+    return False
+
+
 def main() -> int:
     """程序主入口。"""
     # 没有管理员权限时先提权重启：腾讯系界面需要更高完整性才能读到按键
@@ -162,6 +186,8 @@ def main() -> int:
     )
 
     app = QApplication(sys.argv)
+    # 标准按钮中文化（必须在任何弹窗之前）
+    _install_qt_translator(app)
     app.setApplicationName("MacroSmith")
     # 面向用户的名称只显示中文（窗口标题 / 任务栏 / Alt+Tab）
     app.setApplicationDisplayName("宏匠")
@@ -254,7 +280,9 @@ def run_startup_check(app, window, log) -> int:
                    and len(set(bound_tokens)) == len(bound_tokens))
     from PySide6.QtCore import Qt
     from PySide6.QtWidgets import QAbstractItemView, QWidget
-    from ui.main_window import (PAGE_QUICK, PAGE_SCRIPTS, PAGE_SETTINGS)
+    from core.platform import get_backend
+    from ui.main_window import (PAGE_KEYMAP, PAGE_QUICK, PAGE_SCRIPTS,
+                                PAGE_SETTINGS)
     from ui.styles import SIDEBAR_WIDTH, build_stylesheet
     from utils.win_utils import load_app_icon
 
@@ -307,7 +335,7 @@ def run_startup_check(app, window, log) -> int:
     quick_ui_ok = all(hasattr(window.page_quick, name) for name in (
         "chk_enabled", "chk_paste", "btn_save", "spin_delay",
         "combo_method", "_pwd_edits", "_eye_buttons"))
-    quick_page_ok = (window.pages.count() == 5
+    quick_page_ok = (window.pages.count() >= 5
                      and window.pages.widget(PAGE_QUICK) is window.page_quick
                      and window.pages.widget(PAGE_SETTINGS) is window.page_settings)
 
@@ -336,9 +364,17 @@ def run_startup_check(app, window, log) -> int:
         ("窗口可缩放", window.maximumWidth() > 10000 and window.minimumWidth() >= 800,
          f"最小 {window.minimumWidth()}x{window.minimumHeight()}，无固定尺寸限制"),
         ("默认页为「回放与脚本」", window.pages.currentIndex() == PAGE_SCRIPTS,
-         "回放与脚本 / 录制与步骤编辑 / 快捷输入 / 设置 / 关于"),
+         "回放与脚本 / 录制与步骤编辑 / 按键映射 / 快捷输入 / 设置 / 关于"),
         ("快捷输入是独立一级页面", quick_page_ok,
          f"第 {PAGE_QUICK + 1} 页；设置顺延到第 {PAGE_SETTINGS + 1} 页"),
+        ("按键映射页就绪", (window.pages.widget(PAGE_KEYMAP) is window.page_keymap
+                      and window.page_keymap.table.columnCount() == 6
+                      and hasattr(window.page_keymap, "chk_enabled")),
+         f"第 {PAGE_KEYMAP + 1} 页：目标窗口 + 总开关 + "
+         "触发键/动作/位置/鼠标键/时长/备注 6 列"),
+        ("按键映射已接入热键钩子", window.hotkeys.map_wired
+         or not get_backend().caps.window_scope,
+         "复用同一个低级键盘钩子，分发顺序：功能热键 → 映射键 → 放行"),
         ("侧边栏宽度", window.sidebar.width() == SIDEBAR_WIDTH,
          f"{window.sidebar.width()}px（期望 {SIDEBAR_WIDTH}px）"),
         ("侧边栏无「回放」入口", not hasattr(window.sidebar, "btn_play"),

@@ -73,6 +73,8 @@ class Capabilities:
     multi_monitor: bool
     #: 是否有「窗口轮询录制」通道（腾讯系兼容，Windows 专有）
     poll_recording: bool
+    #: 能否枚举窗口、查窗口信息、还原窗口几何（窗口限定录制/回放/按键映射的前提）
+    window_scope: bool
     #: 能否判断指针是否落在某个窗口内（点击前的前置检查）
     cursor_in_window: bool
     #: 能否读写系统剪贴板
@@ -139,6 +141,47 @@ class Screen(Protocol):
 
     def cursor_in_window(self, handle: int) -> bool:
         """指针是否落在某个窗口内。"""
+
+
+class Windows(Protocol):
+    """窗口查询与几何还原（窗口限定录制 / 回放 / 按键映射的底座）。
+
+    返回的窗口字典字段固定为：``handle``（句柄）、``pid``、``exe``（映像路径）、
+    ``class_name``、``title``、``rect``（外框，屏幕物理像素）、``client_rect``
+    （客户区，屏幕物理像素）、``maximized``、``dpi``。
+    解析逻辑在 :mod:`core.window_scope`，这一层只负责"问系统要数据"。
+    """
+
+    def list_windows(self, exclude_pid: int = 0) -> Sequence[dict]:
+        """枚举可见的顶层窗口。"""
+
+    def info(self, handle: int) -> Optional[dict]:
+        """单个窗口的快照；句柄失效返回 ``None``。"""
+
+    def foreground(self) -> int:
+        """当前前台窗口句柄；取不到返回 0。"""
+
+    def window_at(self, x: int, y: int) -> int:
+        """屏幕坐标处最上层窗口的根窗口；没有返回 0。"""
+
+    def root(self, handle: int) -> int:
+        """取顶层根窗口（弹出菜单、子控件都归到所属顶层窗口）。"""
+
+    def pid(self, handle: int) -> int:
+        """窗口所属进程号；取不到返回 0。"""
+
+    def client_origin(self, handle: int) -> Sequence[int] | None:
+        """客户区左上角的屏幕坐标，用于相对坐标换算；取不到返回 None。"""
+
+    def set_rect(self, handle: int, rect: Sequence[int],
+                 activate: bool = True) -> bool:
+        """把窗口摆到指定外框矩形（会先取消最小化/最大化）。"""
+
+    def activate(self, handle: int) -> bool:
+        """把窗口切到前台；被前台锁挡住时返回 ``False``。"""
+
+    def monitors(self) -> Sequence[dict]:
+        """物理显示器列表，用于屏幕物理坐标与界面逻辑坐标之间的换算。"""
 
 
 class Audio(Protocol):
@@ -256,6 +299,7 @@ class Backend:
     caps: Capabilities
     injector: Injector
     screen: Screen
+    windows: Windows
     audio: Audio
     secret: Secret
     shell: Shell

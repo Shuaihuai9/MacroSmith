@@ -896,7 +896,11 @@ def check_hotkey_exclusive() -> None:
     injected = call(0x75, flags=LLKHF_INJECTED)
     check("程序自身注入的按键放行（避免自锁）", injected == 0, f"返回 {injected}")
 
-    check("Win 键与 Esc 永不被独占",
+    # 这个 hook 的 should_block 把 F6 当热键、且没有接映射：
+    # Win 永远放行；Esc 自 2026-12-17 起允许作为映射键，但没映射时必须放行，
+    # 更不能被"功能热键"吞掉（这里 should_block 对一切返回 False 之外的情形
+    # 由 tests/test_key_map.py 的 test_escape_never_acts_as_hotkey 锁着）。
+    check("Win 键永不被独占（Esc 没映射时照常放行）",
           all(call(vk) == 0 for vk in (0x5B, 0x5C, 0x1B)))
 
     check("拦截计数在累计", hook.blocked_count >= 2,
@@ -1803,8 +1807,166 @@ def check_inject_ladder() -> None:
         qi._SENDERS.update(saved_senders)
 
 
+def _run_window_scope_child() -> None:
+    """在干净的子进程里跑双窗口用例，并把结果搬回本次自检。
+
+    本文件前面的弹窗检查会把 ``QT_QPA_PLATFORM`` 设成 ``offscreen``（不弹窗），
+    而 Qt 平台只能在整个进程里选一次：离屏窗口没有真实句柄，
+    ``ws.snapshot`` 自然读不到。这里单独起一个进程、剥掉该环境变量，
+    才能真正开到窗口。
+    """
+    import os
+    import re
+    import subprocess
+
+    env = dict(os.environ)
+    env.pop("QT_QPA_PLATFORM", None)
+    env["PYTHONIOENCODING"] = "utf-8"
+    print("\n[28] 窗口限定（双窗口真机 · 子进程）")
+    try:
+        proc = subprocess.run(
+            [sys.executable, str(Path(__file__).resolve()), "--scope-two-windows"],
+            capture_output=True, text=True, encoding="utf-8", errors="replace",
+            timeout=180, env=env, cwd=str(PROJECT_ROOT),
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        check("双窗口用例可运行", False, str(exc))
+        return
+
+    line_re = re.compile(r"^\s*\[(通过|失败|跳过)\]\s*(.*?)(?:\s+——\s+(.*))?$")
+    seen = 0
+    for line in (proc.stdout or "").splitlines():
+        matched = line_re.match(line)
+        if not matched:
+            continue
+        state, title, detail = matched.group(1), matched.group(2), matched.group(3) or ""
+        seen += 1
+        if state == "跳过":
+            skip(title, detail)
+        else:
+            check(title, state == "通过", detail)
+    if not seen:
+        tail = (proc.stderr or proc.stdout or "子进程没有输出").strip()[-300:]
+        check("双窗口用例可运行", False, tail)
+
+
+def check_window_scope_two_windows() -> None:
+    """双窗口真机用例：判定、相对坐标、严格模式、客户区几何还原。
+
+    真的开两个 Qt 窗口（不注入键鼠），因此不需要用户空手；几秒内自动关闭。
+    窗口标题带「宏匠自检」，万一批量删除请认这两个标题。
+    """
+    from PySide6.QtCore import Qt
+    from PySide6.QtWidgets import QApplication, QWidget
+
+    from core import window_scope as ws
+    from core.platform import get_backend
+
+    if not get_backend().caps.window_scope:
+        print("\n[28] 窗口限定（双窗口真机）")
+        skip("窗口限定双窗口用例", "当前系统不支持窗口查询（仅 Windows）")
+        return
+
+    app = QApplication.instance()
+    if app is not None and app.platformName() == "offscreen":
+        # 前面的离屏检查已经定了平台，本进程里换不回来，交给子进程
+        _run_window_scope_child()
+        return
+    print("\n[28] 窗口限定（双窗口真机）")
+    app = app or QApplication([])
+
+    def make_window(title: str, x: int, y: int) -> QWidget:
+        window = QWidget(None, Qt.Window)
+        window.setWindowTitle(title)
+        window.resize(420, 300)
+        window.move(x, y)
+        window.show()
+        return window
+
+    first = make_window("宏匠自检-窗口A", 120, 120)
+    second = make_window("宏匠自检-窗口B", 640, 120)
+    try:
+        for _ in range(30):
+            app.processEvents()
+            time.sleep(0.01)
+
+        info_a = ws.snapshot(int(first.winId()))
+        info_b = ws.snapshot(int(second.winId()))
+        check("两个自检窗口都能被枚举", info_a is not None and info_b is not None,
+              f"A={getattr(info_a, 'handle', None)} B={getattr(info_b, 'handle', None)}")
+        if info_a is None or info_b is None:
+            return
+
+        ref_a = info_a.as_ref()
+        center_a = ((info_a.client_rect[0] + info_a.client_rect[2]) // 2,
+                    (info_a.client_rect[1] + info_a.client_rect[3]) // 2)
+        center_b = ((info_b.client_rect[0] + info_b.client_rect[2]) // 2,
+                    (info_b.client_rect[1] + info_b.client_rect[3]) // 2)
+
+        loose = ws.WindowScope(ref_a)
+        strict = ws.WindowScope(ref_a, strict=True)
+        check("A 窗口内的事件被接受", loose.accept_mouse(*center_a) is True,
+              f"point={center_a}")
+        check("非严格模式：同进程的 B 窗口也算在窗口内",
+              loose.accept_mouse(*center_b) is True,
+              "右键菜单/下拉列表也靠这条规则才录得到")
+        check("严格模式：B 窗口不算", strict.accept_mouse(*center_b) is False,
+              f"point={center_b}")
+        check("严格模式：A 窗口本身仍然接受",
+              strict.accept_mouse(*center_a) is True)
+
+        local = loose.to_local(*center_a)
+        expected = ((info_a.client_rect[2] - info_a.client_rect[0]) // 2,
+                    (info_a.client_rect[3] - info_a.client_rect[1]) // 2)
+        check("屏幕坐标 → 客户区相对坐标",
+              abs(local[0] - expected[0]) <= 2 and abs(local[1] - expected[1]) <= 2,
+              f"local={local} expected={expected}")
+
+        origin = ws.client_origin(info_a.handle)
+        check("客户区原点可读", origin is not None,
+              f"origin={origin} client_rect={info_a.client_rect}")
+
+        # 客户区模式几何：只调大小、不动位置（窗口放哪儿都行）
+        client_ref = ref_a.with_coord_space(ws.COORD_SPACE_CLIENT)
+        first.resize(500, 380)
+        for _ in range(20):
+            app.processEvents()
+            time.sleep(0.01)
+        changed = ws.snapshot(info_a.handle)
+        check("窗口改尺寸后快照可读", changed is not None)
+        if changed is None:
+            return
+        pos_before = tuple(changed.rect[:2])
+        plan = ws.plan_geometry(changed, client_ref)
+        after = ws.snapshot(info_a.handle)
+        check("客户区模式按客户区大小还原", plan.restored, plan.message)
+        check("还原后客户区尺寸一致",
+              after is not None and ws.size_matches(client_ref, after),
+              f"after={getattr(after, 'client_size', None)} want={client_ref.client_size}")
+        check("还原不改窗口位置", after is not None
+              and abs(after.rect[0] - pos_before[0]) <= 2
+              and abs(after.rect[1] - pos_before[1]) <= 2,
+              f"before={pos_before} after={getattr(after, 'rect', None)}")
+        fresh_origin = ws.client_origin(info_a.handle)
+        check("相对坐标偏移等于客户区原点",
+              fresh_origin is not None
+              and abs(plan.offset_x - fresh_origin[0]) <= 2
+              and abs(plan.offset_y - fresh_origin[1]) <= 2,
+              f"offset=({plan.offset_x},{plan.offset_y}) origin={fresh_origin}")
+    finally:
+        first.close()
+        second.close()
+        for _ in range(10):
+            app.processEvents()
+            time.sleep(0.01)
+
+
 def main() -> int:
     setup_console_logging()
+    if "--scope-two-windows" in sys.argv[1:]:
+        # 子进程模式：只跑双窗口用例（真实 Qt 平台，见 _run_window_scope_child）
+        check_window_scope_two_windows()
+        return 0 if all(ok for _title, ok, _detail in _results) else 1
     print("=" * 66)
     print("MacroSmith 宏匠 —— 核心功能自检（命令行）")
     print("=" * 66)
@@ -1836,6 +1998,7 @@ def main() -> int:
     check_os_hooks()
     check_direct_input()
     check_inject_ladder()
+    check_window_scope_two_windows()
 
     total = len(_results)
     failed = [r for r in _results if not r[1]]

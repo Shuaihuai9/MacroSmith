@@ -41,6 +41,7 @@ from typing import Callable, Iterable, Optional
 #: ``core.win_input``——那是唯一会调 ``SendInput`` 的地方，钩子在这里认领
 #: 「自己敲的键」。win_input 不反向依赖本模块，不存在循环导入。
 from core.win_input import INJECT_TAG
+from core.key_map import MOD_ALT, MOD_CTRL, MOD_SHIFT, MOD_WIN
 
 log = logging.getLogger(__name__)
 
@@ -87,6 +88,19 @@ def should_passthrough(flags: int, extra_info: int = 0) -> bool:
     """
     return (int(extra_info) & 0xFFFFFFFF) == INJECT_TAG
 
+#: 修饰键的虚拟键码 -> 修饰位（与 :mod:`core.key_map` 的掩码一致）。
+#:
+#: 左右两个键位都要认：低级钩子报上来的是 ``VK_LCONTROL`` / ``VK_RCONTROL``
+#: 这类具体键位，而不是 ``VK_CONTROL``。修饰键状态由钩子**自己**按键序维护，
+#: 不用 ``GetAsyncKeyState``：后者在钩子回调里查到的状态可能还没更新，
+#: 同一组合键会时灵时不灵。
+_MOD_VK_BITS: dict[int, int] = {
+    0x10: MOD_SHIFT, 0xA0: MOD_SHIFT, 0xA1: MOD_SHIFT,
+    0x11: MOD_CTRL, 0xA2: MOD_CTRL, 0xA3: MOD_CTRL,
+    0x12: MOD_ALT, 0xA4: MOD_ALT, 0xA5: MOD_ALT,
+    0x5B: MOD_WIN, 0x5C: MOD_WIN,
+}
+
 #: 判断钩子是否仍然有效（HM_NCOM，Chrome 与多个安全软件也用它做探活）
 _HM_NCOM = 0x001D
 _SMTO_ABORTIFHUNG = 0x0002
@@ -96,8 +110,11 @@ _SMTO_BLOCK = 0x0001
 PROTECTED_VKS = frozenset({
     0x5B,  # LWin
     0x5C,  # RWin
-    0x1B,  # Esc
+    0x1B,  # Esc（只对**热键**保留；窗口内映射可以把它当触发键，见 _hook_proc）
 })
+
+#: Esc 的虚拟键码：唯一一个"热键碰不到、映射可以吞"的键
+VK_ESCAPE = 0x1B
 
 #: 快捷输入的热键（F1–F4）。这四个键即使**没匹配上**也要记一条日志：
 #: 「按了没反应」有两种完全不同的原因——①钩子根本没收到事件（被上游的
@@ -208,12 +225,24 @@ class KeyboardHook:
     should_block:
         ``fn(vk) -> bool``，返回是否需要独占拦截该键。
         每次按键都会问一次，便于运行时动态改键。
+    map_key:
+        ``fn(vk, mods) -> bool``，窗口内按键映射的命中查询（``mods`` 是
+        :mod:`core.key_map` 的修饰位掩码）。返回 True 表示**要吞掉**这个键。
+        分发顺序固定为「功能热键 → 映射键 → 放行」：用户完全可能把 F9 设成
+        映射键，顺序反了就再也停不了录制。
+    on_mapped:
+        ``fn(vk, mods)``，命中映射时回调（只允许"查表入队"，绝不能注入：
+        低级钩子回调超时会被系统摘掉，表现是"映射突然全部失灵"）。
     """
 
     def __init__(self, on_hotkey: Optional[Callable[[int], None]] = None,
-                 should_block: Optional[Callable[[int], bool]] = None) -> None:
+                 should_block: Optional[Callable[[int], bool]] = None,
+                 map_key: Optional[Callable[[int, int], bool]] = None,
+                 on_mapped: Optional[Callable[[int, int], None]] = None) -> None:
         self._on_hotkey = on_hotkey
         self._should_block = should_block or (lambda vk: False)
+        self._map_key = map_key
+        self._on_mapped = on_mapped
 
         self._thread: Optional[threading.Thread] = None
         self._thread_id: Optional[int] = None
@@ -223,6 +252,10 @@ class KeyboardHook:
         self._running = False
         self._last_error = ""
         self._blocked_count = 0
+        #: 当前按住的修饰键（钩子线程自己维护，见 _MOD_VK_BITS）
+        self._mod_vks: set[int] = set()
+        #: 已被映射吞掉的触发键（抬起时还它一个"吞"，自动重复也只吞不重发）
+        self._mapped_vks: set[int] = set()
         #: 是否已经在这台机器上见过「别人注入的按键」。见一次就够——这条日志
         #: 是「热键为什么没反应」的第一现场（QQ 登录框那类安全输入会把真人
         #: 按键重新注入）。只打一次，别把日志刷爆。
@@ -292,6 +325,10 @@ class KeyboardHook:
         self._thread = None
         self._thread_id = None
         self._proc = None
+        # 钩子卸载期间的按键我们收不到，按住状态必须清空，
+        # 否则下次装上钩子会把"上次没抬起的 Ctrl"当成一直按着。
+        self._mod_vks.clear()
+        self._mapped_vks.clear()
 
     # ------------------------------------------------------------------
     # 探活
@@ -408,31 +445,76 @@ class KeyboardHook:
             if passthrough:
                 return user32.CallNextHookEx(None, n_code, w_param, l_param)
 
-            if not (is_down or is_up) or vk in PROTECTED_VKS:
+            # 修饰键状态：**必须在 PROTECTED 判断之前记**——Win 是受保护键
+            # （永远放行），但它仍然可以参与 "win+j" 这类映射组合。
+            if vk in _MOD_VK_BITS:
+                if is_down:
+                    self._mod_vks.add(vk)
+                elif is_up:
+                    self._mod_vks.discard(vk)
+
+            if not (is_down or is_up):
+                return user32.CallNextHookEx(None, n_code, w_param, l_param)
+            # Win 键永远放行：吞掉会让整个系统的 Win+方向键/Win+D 失灵。
+            # **Esc 是唯一例外**（2026-12-17 用户要求）：功能热键仍然永远
+            # 碰不到它（下面 *不应命中热键* 的写法），但窗口内按键映射可以
+            # 把它当触发键——否则用户没法在模拟器里用 Esc。
+            if vk in PROTECTED_VKS and vk != VK_ESCAPE:
                 return user32.CallNextHookEx(None, n_code, w_param, l_param)
 
+            # 第一级：功能热键（录制/回放/快捷输入）。优先级最高，不能反——
+            # 用户把 F9 设成映射键之后还得能停录制。
+            # Esc 跳过这一级：它只允许被"映射"吞，不能被"热键"吞。
             should = False
-            try:
-                should = bool(self._should_block(vk))
-            except Exception:  # pragma: no cover - 回调异常不能中断钩子链
-                log.debug("should_block 回调异常", exc_info=True)
-                should = False
+            if vk != VK_ESCAPE:
+                try:
+                    should = bool(self._should_block(vk))
+                except Exception:  # pragma: no cover - 回调异常不能中断钩子链
+                    log.debug("should_block 回调异常", exc_info=True)
+                    should = False
+
+            # 第二级：窗口内按键映射（只在「按下」时触发一次动作；
+            # 抬起与自动重复跟着一起吞掉，但不再重复执行）
+            mods = self._mods_mask()
+            mapped = False
+            if not should:
+                if is_down:
+                    if vk in self._mapped_vks:
+                        mapped = True          # 自动重复：继续吞，不重复触发
+                    elif self._map_key is not None:
+                        try:
+                            mapped = bool(self._map_key(vk, mods))
+                        except Exception:  # pragma: no cover
+                            log.debug("映射查询异常", exc_info=True)
+                            mapped = False
+                        if mapped:
+                            self._mapped_vks.add(vk)
+                            if self._on_mapped is not None:
+                                try:
+                                    self._on_mapped(vk, mods)
+                                except Exception:  # pragma: no cover
+                                    log.debug("映射投递异常", exc_info=True)
+                else:
+                    mapped = vk in self._mapped_vks
+                    if mapped:
+                        self._mapped_vks.discard(vk)
 
             # 快捷输入的热键（F1–F4）不论命中与否都留一行现场证据：
             # 只有这一行能区分「钩子没收到」和「收到了但没匹配」。
-            if is_down and (should or vk in _QUICK_VKS):
-                log.info("钩子看到按键 vk=%#06x（%s）命中=%s 注入=%s extra=%#x 前台=%r",
-                         vk, _KEY_NAMES.get(vk, "?"), should,
+            if is_down and (should or mapped or vk in _QUICK_VKS):
+                log.info("钩子看到按键 vk=%#06x（%s）热键=%s 映射=%s 注入=%s "
+                         "extra=%#x 前台=%r",
+                         vk, _KEY_NAMES.get(vk, "?"), should, mapped,
                          bool(info.flags & LLKHF_INJECTED),
                          int(info.dwExtraInfo), _foreground_class())
 
-            if not should:
+            if not (should or mapped):
                 return user32.CallNextHookEx(None, n_code, w_param, l_param)
 
             # 独占：吞掉事件，不再传给其它程序。
-            # 只在“按下”时触发动作，避免抬起时重复执行。
+            # 热键只在"按下"时触发动作，避免抬起时重复执行。
             self._blocked_count += 1
-            if is_down and self._on_hotkey is not None:
+            if is_down and should and self._on_hotkey is not None:
                 try:
                     self._on_hotkey(vk)
                 except Exception:  # pragma: no cover
@@ -441,6 +523,13 @@ class KeyboardHook:
         except Exception:  # pragma: no cover - 防御性
             log.debug("键盘钩子回调异常", exc_info=True)
         return user32.CallNextHookEx(None, n_code, w_param, l_param)
+
+    def _mods_mask(self) -> int:
+        """当前按住的修饰键掩码（钩子线程内调用，最多 8 个元素）。"""
+        mask = 0
+        for held in self._mod_vks:
+            mask |= _MOD_VK_BITS.get(held, 0)
+        return mask
 
 
 def hook_supported() -> bool:

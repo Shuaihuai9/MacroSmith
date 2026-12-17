@@ -17,22 +17,28 @@ import os
 import re
 import threading
 import time
+import traceback
 from enum import Enum
 from pathlib import Path
 from typing import Any, Optional
 
 from PySide6.QtCore import QSize, Qt, QTimer, Signal
-from PySide6.QtWidgets import (QComboBox, QFileDialog, QHBoxLayout,
-                               QLabel, QLineEdit, QMessageBox, QPushButton,
-                               QSizePolicy, QStackedWidget, QVBoxLayout, QWidget)
+from PySide6.QtWidgets import (QButtonGroup, QCheckBox, QComboBox, QFileDialog,
+                               QFrame, QHBoxLayout, QLabel, QLineEdit,
+                               QMessageBox, QPushButton, QRadioButton,
+                               QScrollArea, QSizePolicy, QStackedWidget,
+                               QVBoxLayout, QWidget)
 
 from core import event_parser as ep
+from core import key_map as km
 from core import quick_input as qi
+from core import window_scope as ws
 from core.config import (Config, DEFAULT_HOTKEYS, HOTKEY_LABELS,
                          QUICK_HOTKEY_ACTIONS, QUICK_HOTKEY_LABELS,
                          QUICK_PASSWORD_SLOTS)
 from core.hotkey_manager import HotkeyManager, display_name, key_to_vk, parse_key
 from core.hotkey_sets import delete_set, find_set, suggest_name, USER_PREFIX
+from core.key_mapper import KeyMapper, MappingRunner
 from core.player import MODE_STEP, MODE_TIMED, MacroPlayer
 from core.platform import get_backend
 from core.recorder import DEFAULT_IGNORED_KEYS, Recorder
@@ -42,9 +48,12 @@ from ui.event_list import EventListWidget, _make_icon
 from ui.frameless import WindowShell
 from ui.script_manager import ScriptManagerPage
 from ui.quick_page import QuickInputPage
+from ui.key_map_page import KeyMapPage
+from ui.map_editor import edit_key_map
 from ui.settings import SettingsPage
 from ui.sidebar import Sidebar
 from ui.name_dialog import ask_name, script_stems
+from ui.window_picker import pick_window
 from ui.step_dialog import InsertStepDialog
 from ui.step_editor import edit_step_dialog
 from ui.time_dialog import ask_total_duration
@@ -52,17 +61,19 @@ from utils.win_utils import WINDOW_TITLE, ensure_dir, is_admin
 
 log = logging.getLogger(__name__)
 
-APP_VERSION = "1.2.0"
+APP_VERSION = "1.3.0"
 
 #: 内容区页面下标
 #: 页面下标。第六阶段把「脚本库」上移为第一页并改名为「回放与脚本」：
 #: 日常使用的入口放在最前面，降低「停在录制页误覆写已保存脚本」的风险。
 #: 2026-11-13：快捷输入从设置页独立出来，插在第三位，设置/关于顺延。
+#: 2026-12-17：按键映射按需求上移到第三位，快捷输入/设置/关于顺延。
 PAGE_SCRIPTS = 0      # 回放与脚本（默认页）
 PAGE_RECORD = 1       # 录制与步骤编辑
-PAGE_QUICK = 2        # 快捷输入（文本模拟打字）
-PAGE_SETTINGS = 3
-PAGE_ABOUT = 4
+PAGE_KEYMAP = 2       # 按键映射（窗口内一个键对应一个鼠标动作）
+PAGE_QUICK = 3        # 快捷输入（文本模拟打字）
+PAGE_SETTINGS = 4
+PAGE_ABOUT = 5
 #: 向后兼容别名（旧代码/测试里用 PAGE_LIBRARY 指脚本页）
 PAGE_LIBRARY = PAGE_SCRIPTS
 
@@ -130,11 +141,44 @@ class MainWindow(WindowShell):
     sig_poll_stop = Signal()             # 兼容轮询通道检测到停止热键（轮询线程）
     sig_poll_pause = Signal()            # 兼容轮询通道检测到暂停/继续热键（轮询线程）
     sig_quick_done = Signal(str)         # 快捷输入敲完（打字线程 -> 主线程）
+    sig_keymap_fired = Signal(str)       # 一条按键映射执行完（映射线程 -> 主线程）
+    sig_keymap_error = Signal(str)       # 映射执行失败（目标窗口不在了等）
 
     def __init__(self, config: Optional[Config] = None) -> None:
         super().__init__(WINDOW_TITLE)
         self.config = config or Config()
         self.state = State.IDLE
+        # 窗口限定录制的状态：``_scope_target`` 是当前选中的目标窗口描述，
+        # ``_scope_loading`` 用于屏蔽「程序化勾选单选按钮」时的配置回写。
+        self._scope_target: Optional[ws.WindowRef] = None
+        self._scope_loading = False
+        #: 当前脚本自带的窗口绑定（回放以此为准，不受录制范围单选影响）
+        self._script_target: Optional[ws.WindowRef] = None
+        #: 当前脚本的坐标系：client = 窗口内相对坐标，screen = 屏幕绝对坐标
+        self._coord_space = ws.COORD_SPACE_SCREEN
+        #: 本次回放的窗口摆位结论（:class:`core.window_scope.GeometryPlan`）
+        self._play_geometry: Optional[ws.GeometryPlan] = None
+        #: 本次回放的守门判定器
+        self._play_scope: Optional[ws.WindowScope] = None
+        self._scope_wait_shown = False
+        #: 回放期间轮询守门状态（等待窗口时给用户提示）
+        self._scope_timer = QTimer(self)
+        self._scope_timer.setInterval(300)
+        self._scope_timer.timeout.connect(self._on_scope_tick)
+        # ---------------- 按键映射（第三阶段） ----------------
+        #: 映射绑定的目标窗口（与录制范围、脚本绑定互不影响）
+        self._map_target: Optional[ws.WindowRef] = None
+        #: 当前窗口的映射表（从 maps/<进程名>-<类名>.json 读出）
+        self._key_map = km.KeyMap()
+        #: 目标窗口失焦后只 aborts 一次，回到前台再重新允许
+        self._keymap_aborted = False
+        self._keymap_last_status = ""
+        #: 上次尝试重新找回目标窗口的时刻（找不到时别每 250ms 枚举一次窗口）
+        self._keymap_resolve_ts = 0.0
+        #: 轮询映射状态：窗口在前台吗、映射还生效吗
+        self._keymap_timer = QTimer(self)
+        self._keymap_timer.setInterval(250)
+        self._keymap_timer.timeout.connect(self._on_keymap_tick)
         # 样式表同时挂到窗口上，保证子控件无论从哪一层都能取到样式
         self.setStyleSheet(styles.build_stylesheet())
         # 无边框窗口需要显式设置窗口图标（任务栏与 Alt+Tab 都用它）
@@ -191,6 +235,17 @@ class MainWindow(WindowShell):
             is_executing=lambda: self.player.is_executing,
             exclusive=self.config.hotkey_exclusive,
         )
+        # 按键映射服务：几何查询延迟到运行时（那时才解析出目标窗口句柄），
+        # 注入守卫直接复用回放器的同一个"自身事件"标志。
+        self.key_mapper = KeyMapper(runner=MappingRunner(
+            geometry=lambda: self._keymap_geometry(),
+            guard=self.player.injection_guard,
+            on_fired=lambda m: self.sig_keymap_fired.emit(
+                f"{m.display_key}，{m.describe()}"),
+            on_error=self.sig_keymap_error.emit,
+        ))
+        if get_backend().caps.window_scope:
+            self.hotkeys.set_key_map(self.key_mapper.lookup, self.key_mapper.pressed)
 
         # ---------------- 界面 ----------------
         self._build_ui()
@@ -200,6 +255,7 @@ class MainWindow(WindowShell):
         self._refresh_profile_combo()     # 方案下拉：必须在建好界面之后
         self._register_hotkeys()
         self._refresh_hotkey_conflicts(notify=False)
+        self._restore_key_map_ui()
         self._refresh_status()
         self._set_state(State.IDLE)
         self.refresh_script_library()
@@ -244,13 +300,14 @@ class MainWindow(WindowShell):
 
         self.page_record = self._build_record_page()
         self.page_library = ScriptManagerPage(self.pages)
+        self.page_keymap = KeyMapPage(self.pages)
         self.page_quick = QuickInputPage(self.pages)
         self.page_settings = SettingsPage(self.pages)
         self.page_about = self._build_about_page()
         # 顺序必须与 PAGE_* 常量、侧边栏按钮顺序**三处一致**：
         # 索引写错不会报错，只会静默地把用户带到错误的页面。
-        for page in (self.page_library, self.page_record, self.page_quick,
-                     self.page_settings, self.page_about):
+        for page in (self.page_library, self.page_record, self.page_keymap,
+                     self.page_quick, self.page_settings, self.page_about):
             self.pages.addWidget(page)
         self.pages.setCurrentIndex(PAGE_SCRIPTS)
 
@@ -383,6 +440,63 @@ class MainWindow(WindowShell):
             button_row.addWidget(btn)
         top_layout.addWidget(action_bar)
 
+        # ---- 录制范围：全屏 / 指定窗口 ----
+        # 刻意不塞进上面那排按钮：那一行已经排满 10 个按钮、可用宽度基本
+        # 用尽，再加控件会把文字挤到裁掉。这里单独占一行，并保持默认「全屏」，
+        # 与原有行为完全一致。
+        scope_row = QHBoxLayout()
+        scope_row.setSpacing(8)
+        scope_tip = QLabel("录制范围", top)
+        scope_tip.setObjectName("Muted")
+        scope_row.addWidget(scope_tip)
+
+        self.radio_scope_full = QRadioButton("全屏", top)
+        self.radio_scope_window = QRadioButton("指定窗口", top)
+        self.radio_scope_full.setToolTip("录制整个桌面（原有行为）")
+        self.radio_scope_window.setToolTip(
+            "只录制指定窗口：切到别的窗口时的操作不会记入脚本")
+        self._scope_group = QButtonGroup(top)
+        self._scope_group.addButton(self.radio_scope_full)
+        self._scope_group.addButton(self.radio_scope_window)
+        for radio in (self.radio_scope_full, self.radio_scope_window):
+            radio.setCursor(Qt.PointingHandCursor)
+            scope_row.addWidget(radio)
+
+        self.lbl_scope_target = QLabel("", top)
+        self.lbl_scope_target.setObjectName("Muted")
+        scope_row.addWidget(self.lbl_scope_target)
+
+        self.btn_pick_window = QPushButton("选择窗口", top)
+        self.btn_pick_window.setObjectName("SecondaryButton")
+        self.btn_pick_window.setCursor(Qt.PointingHandCursor)
+        self.btn_pick_window.setToolTip("选择目标窗口（可倒计时抓取当前前台窗口）")
+        scope_row.addWidget(self.btn_pick_window)
+        scope_row.addStretch(1)
+        top_layout.addLayout(scope_row)
+
+        self.lbl_scope_hint = QLabel(
+            "指定窗口时：切到其他窗口的操作不会记入脚本。", top)
+        self.lbl_scope_hint.setObjectName("Muted")
+        top_layout.addWidget(self.lbl_scope_hint)
+
+        # 严格模式（第四阶段）：窗口判定是否只认目标窗口本身。
+        self.chk_scope_strict = QCheckBox("严格模式（只认目标窗口本身）", top)
+        self.chk_scope_strict.setToolTip(
+            "关（默认）：目标程序自己的右键菜单、下拉列表、对话框也算「在窗口里」，"
+            "所以菜单操作录得到。\n"
+            "开：只认目标那一个窗口，别的窗口（哪怕是同一个程序的）一律不算，"
+            "适合同一个程序会到处弹窗的情况。")
+        self.chk_scope_strict.setCursor(Qt.PointingHandCursor)
+        self.chk_scope_strict.toggled.connect(self._on_scope_strict_toggled)
+        top_layout.addWidget(self.chk_scope_strict)
+
+        # 两个单选都要接：只接「全屏」时，点「指定窗口」只会让全屏变成未选中，
+        # 收到的是 toggled(False) 会被直接忽略——选择器与目标文案都不会刷新。
+        self.radio_scope_full.toggled.connect(self._on_scope_mode_toggled)
+        self.radio_scope_window.toggled.connect(self._on_scope_mode_toggled)
+        self.btn_pick_window.clicked.connect(self._on_pick_scope_window)
+        self._restore_scope_ui()
+
         # 第九阶段起：「仅录制点击坐标」与「记录鼠标移动」两个开关已删除，
         # 录制始终记录鼠标移动（带抖动过滤）+ 点击 + 滚轮 + 键盘。
 
@@ -479,6 +593,10 @@ class MainWindow(WindowShell):
             "· 脚本库：浏览、预览、加载、重命名、删除、新建脚本",
             "· 模式一 原速回放：按录制时的间隔重现全部操作，支持暂停与停止",
             "· 模式二 单步热键：按操作单元逐步执行，PageUp/PageDown 控制进度",
+            "· 窗口限定录制 / 回放：只录指定窗口里的操作，坐标按目标窗口客户区存，"
+            "窗口挪位置也能回放；可选严格模式（只认目标窗口本身，同程序弹窗不算在内）",
+            "· 窗口内按键映射：把一个窗口里的某个键映射成鼠标单击 / 长按 / 拖动 / 滚轮，"
+            "一个窗口一份映射、可命名切换；只在目标窗口前台时生效",
             "· 回放期间程序注入的事件会被自动忽略，不会二次录制",
             "· 快捷键方案：出厂<b>不占用任何按键</b>，在「设置 → 快捷键方案」里选一个现成的"
             "（随软件附带「标准方案」），或直接改某个键——第一次改键会自动另存为"
@@ -536,8 +654,12 @@ class MainWindow(WindowShell):
             row.addWidget(info_label, 1)
             card_layout.addLayout(row)
 
-        layout.addWidget(card)
-        layout.addStretch(1)
+        # 功能概览越来越长：放进滚动区，窗口矮的时候不会被裁掉底部
+        scroll = QScrollArea(page)
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.NoFrame)
+        scroll.setWidget(card)
+        layout.addWidget(scroll, 1)
         return page
 
     # ==================================================================
@@ -548,6 +670,7 @@ class MainWindow(WindowShell):
         self.sidebar.record_clicked.connect(lambda: self._show_page(PAGE_RECORD))
         self.sidebar.library_clicked.connect(lambda: self._show_page(PAGE_SCRIPTS))
         self.sidebar.quick_clicked.connect(lambda: self._show_page(PAGE_QUICK))
+        self.sidebar.keymap_clicked.connect(lambda: self._show_page(PAGE_KEYMAP))
         self.sidebar.settings_clicked.connect(lambda: self._show_page(PAGE_SETTINGS))
         self.sidebar.about_clicked.connect(lambda: self._show_page(PAGE_ABOUT))
 
@@ -609,6 +732,14 @@ class MainWindow(WindowShell):
         self.sig_player_error.connect(self._on_error)
         self.sig_hotkey.connect(self._on_hotkey_action)
         self.sig_quick_done.connect(self._set_message)
+        # 按键映射页
+        self.page_keymap.edit_requested.connect(self._on_edit_key_map)
+        self.page_keymap.new_window_requested.connect(self._on_new_map_window)
+        self.page_keymap.map_selected.connect(self._on_map_selected)
+        self.page_keymap.delete_map_requested.connect(self._on_delete_map)
+        self.page_keymap.enabled_toggled.connect(self._on_key_map_enabled)
+        self.sig_keymap_fired.connect(self._on_key_map_fired)
+        self.sig_keymap_error.connect(self._set_message)
 
     # ==================================================================
     # 热键
@@ -1093,6 +1224,434 @@ class MainWindow(WindowShell):
                 "快捷输入已启用，但还没有可用的热键：请填一段密码，"
                 "或给「剪贴板」设一个热键后保存。")
 
+    # ==================================================================
+    # 窗口限定录制：目标窗口的选择与保存（阶段一）
+    # ==================================================================
+    def _restore_scope_ui(self) -> None:
+        """按配置恢复「录制范围」的界面状态（默认全屏）。"""
+        self._scope_target = self.config.record_target
+        mode = self.config.record_scope_mode
+        self._scope_loading = True
+        try:
+            self.radio_scope_window.setChecked(mode == "window")
+            self.radio_scope_full.setChecked(mode != "window")
+            self.chk_scope_strict.setChecked(self.config.scope_strict)
+        finally:
+            self._scope_loading = False
+        self._update_scope_row()
+
+    def _update_scope_row(self) -> None:
+        """刷新范围行的可见性与目标窗口文案。"""
+        window_mode = bool(self.radio_scope_window.isChecked())
+        self.lbl_scope_target.setVisible(window_mode)
+        self.btn_pick_window.setVisible(window_mode)
+        self.lbl_scope_hint.setVisible(window_mode)
+        self.chk_scope_strict.setVisible(window_mode)
+        if not window_mode:
+            return
+        target = self._scope_target
+        if target is None:
+            self.lbl_scope_target.setText("尚未选择窗口")
+            return
+        # 只在切换/选择时查一次，不参与录制时的逐帧刷新
+        found = ws.resolve(target) is not None
+        self.lbl_scope_target.setText(
+            target.describe() + ("" if found else "（当前未找到）"))
+
+    def _on_scope_mode_toggled(self, checked: bool) -> None:
+        if not checked or self._scope_loading:
+            return
+        mode = "window" if self.radio_scope_window.isChecked() else "fullscreen"
+        if mode == "window" and self._scope_target is None:
+            # 不允许带着空绑定进入「指定窗口」，直接弹选择器
+            self._on_pick_scope_window()
+        self.config.set_record_scope_mode(
+            "window" if self.radio_scope_window.isChecked() else "fullscreen")
+        self.config.save()
+        self._update_scope_row()
+
+    def _on_scope_strict_toggled(self, checked: bool) -> None:
+        """严格模式开关：立即落盘，下次录制/守门按新规则判定。"""
+        if self._scope_loading:
+            return
+        self.config.set("player.scope_strict", bool(checked))
+        self.config.save()
+        self._set_message(
+            "窗口判定：严格模式（只认目标窗口本身）"
+            if checked else
+            "窗口判定：同进程的菜单/对话框也算在窗口内")
+
+    def _on_pick_scope_window(self) -> None:
+        ref = pick_window(self, self._scope_target)
+        if ref is None:
+            if self._scope_target is None:
+                # 取消了又没有历史目标：退回全屏，不留在半截状态
+                self._scope_loading = True
+                try:
+                    self.radio_scope_full.setChecked(True)
+                finally:
+                    self._scope_loading = False
+                self.config.set_record_scope_mode("fullscreen")
+                self.config.save()
+            self._update_scope_row()
+            return
+        self._scope_target = ref
+        self.config.set_record_target(ref)
+        self.config.set_record_scope_mode("window")
+        self.config.save()
+        self._scope_loading = True
+        try:
+            self.radio_scope_window.setChecked(True)
+        finally:
+            self._scope_loading = False
+        self._update_scope_row()
+        self._set_message(f"录制范围已限定为：{ref.describe()}")
+
+    def _current_target_binding(self) -> Optional[ws.WindowRef]:
+        """当前脚本该写入的窗口绑定；全屏模式下一律不写。"""
+        if self.radio_scope_window.isChecked():
+            ref = self._scope_target
+            if ref is None:
+                return None
+            # 坐标系跟着脚本：窗口内录的就是相对坐标，全屏录的是屏幕坐标
+            return ref.with_coord_space(self._coord_space)
+        return None
+
+    # ==================================================================
+    # 按键映射（第三阶段：窗口内一个键对应一个鼠标动作）
+    # ==================================================================
+    def _restore_key_map_ui(self) -> None:
+        """启动时恢复映射页：上次选过的窗口 + 总开关 + 该窗口的映射表。"""
+        ref = self.config.record_target
+        self._set_map_target(ref, remember=False)
+        self.page_keymap.set_enabled(bool(self.config.get("key_map.enabled", False)))
+        self._keymap_timer.start()
+
+    def _map_hotkey_labels(self) -> dict[str, str]:
+        """动作名 -> 中文名（映射冲突提示要说清撞了哪个功能）。"""
+        labels: dict[str, str] = {}
+        for action in self._hotkey_bindings():
+            labels[action] = self._hotkey_name(action)
+        return labels
+
+    def _set_map_target(self, ref: Optional[ws.WindowRef],
+                        remember: bool = False) -> None:
+        """切换映射的目标窗口：重新解析句柄并载入该窗口的映射文件。"""
+        self._map_target = ref
+        if remember:
+            self.config.set_record_target(ref)
+            self.config.save()
+        self._keymap_resolve_ts = time.monotonic()
+        ready = False
+        if ref is not None:
+            ready = self.key_mapper.set_target(ref)
+            self._key_map = km.load_map(self.config.base_dir, ref)
+        else:
+            self.key_mapper.set_target(None)
+            self._key_map = km.KeyMap()
+        self.key_mapper.set_map(self._key_map)
+        self.page_keymap.set_mappings(self._key_map.items)
+        self._apply_key_map_enabled()
+        self._refresh_key_map_ui(ready=ready)
+        self._refresh_map_list()
+
+    def _keymap_geometry(self) -> Optional[tuple[int, int, int, int]]:
+        """目标窗口**当前**客户区的屏幕矩形（映射坐标换算的基准）。"""
+        handle = self.key_mapper.handle
+        if not handle:
+            return None
+        info = ws.snapshot(handle)
+        if info is None or info.client_rect is None:
+            return None
+        return info.client_rect
+
+    def _apply_key_map_enabled(self) -> None:
+        """按「配置开关 + 当前状态 + 是否绑定窗口」算映射是否真的生效。
+
+        录制与回放期间必须停用：录制时映射注入的点击会被录成脚本步骤，
+        回放时物理按键也不该在旁边乱点。
+        """
+        wanted = bool(self.config.get("key_map.enabled", False))
+        active = (wanted and self.state is State.IDLE
+                  and self._map_target is not None
+                  and bool(self.key_mapper.handle))
+        was = self.key_mapper.enabled
+        self.key_mapper.set_enabled(active)
+        if was and not active:
+            self.key_mapper.abort()
+        if not active:
+            self._keymap_aborted = False
+
+    def _refresh_key_map_ui(self, ready: Optional[bool] = None) -> None:
+        """把映射的现状同步到页面（目标窗口、开关、表格、提示、冲突）。"""
+        if not hasattr(self, "page_keymap"):
+            return
+        ref = self._map_target
+        if ref is None:
+            text = "未绑定窗口（点「在窗口上编辑映射」，在遮罩上单击目标窗口）"
+        else:
+            if ready is None:
+                ready = bool(self.key_mapper.handle)
+            text = ref.describe()
+            if not ready:
+                text += "（现在没找到这个窗口）"
+        self.page_keymap.set_target_text(text, ready=bool(ref) and bool(ready),
+                                         bound=ref is not None)
+
+        caps = get_backend().caps
+        if not caps.window_scope:
+            notice = "当前系统不支持窗口查询，按键映射不可用（仅 Windows 支持）。"
+        elif not self.hotkeys.exclusive:
+            notice = ("热键独占模式未开启：映射必须吞键，"
+                      "请到「设置」页开启独占模式后再用。")
+        elif not self.hotkeys.is_running:
+            notice = "全局热键没有启动，映射不会生效。"
+        else:
+            notice = ""
+        self.page_keymap.set_notice(notice)
+        self.page_keymap.set_enabled(bool(self.config.get("key_map.enabled", False)))
+        self.page_keymap.set_mappings(self._key_map.items)
+        self._refresh_key_map_conflicts()
+        self._update_keymap_status()
+
+    def _refresh_key_map_conflicts(self) -> None:
+        """已保存的映射与全局热键的冲突（热键改了就重算，页面上直接标红）。"""
+        if not hasattr(self, "page_keymap"):
+            return
+        pairs = [(combo, self._hotkey_name(action))
+                 for combo, action in self._key_map.conflicts(self._hotkey_bindings())]
+        self.page_keymap.set_conflicts(pairs)
+
+    def _on_edit_key_map(self) -> None:
+        self._open_key_map_editor(force_pick=False)
+
+    def _on_new_map_window(self) -> None:
+        self._open_key_map_editor(force_pick=True)
+
+    def _open_key_map_editor(self, force_pick: bool) -> None:
+        """打开全屏编辑遮罩：选窗口 → 在窗口上取点编辑 → 完成编辑即保存。
+
+        ``force_pick=True``：无论是否已绑定窗口，都先让用户点一个窗口
+        （页面左侧「选择新窗口」）。
+
+        ★ 编辑期间**挂起全局热键**：用户要把 F6/F9 这类键录进映射，热键必须让路，
+        否则按一下就开始录制/回放了。遮罩里的编辑也在此期间暂停映射本身。
+        """
+        if not get_backend().caps.window_scope:
+            self._set_message("当前系统不支持窗口查询，按键映射不可用。")
+            return
+        if not self.hotkeys.exclusive:
+            QMessageBox.information(
+                self, "按键映射",
+                "按键映射需要吞掉按键，只能在「热键独占模式」下工作。\n\n"
+                "请到「设置」页开启独占模式后再编辑映射。")
+            return
+        ref = self._map_target
+        restore_maximized = bool(self.windowState() & Qt.WindowMaximized)
+        self.hotkeys.set_suspended(True)
+        self.key_mapper.set_enabled(False)
+        # 遮罩铺满全屏；主窗口留在最前面只会挡住目标窗口（用户上一次就是
+        # 看到"资源管理器被挡在宏匠后面"）。先把主窗口最小化，编辑完再放回来。
+        # ★ 遮罩的父窗口必须传 None：带父窗口的话，主窗口一最小化，
+        #   子窗口会跟着一起消失，用户看到的就是"点了没反应"。
+        self.showMinimized()
+        try:
+            target, saved, saved_name = edit_key_map(
+                None, ref,
+                # 「选择新窗口」：新窗口的映射从空表开始，不能把旧窗口的
+                # 映射顺手带过去（否则用户会以为新窗口本来就有这些键）。
+                [] if force_pick else self._key_map.items,
+                self._hotkey_bindings(), self._map_hotkey_labels(),
+                # 名称跟着窗口走：新窗口从空白开始起名
+                "" if force_pick else self._key_map.name,
+                validator=self._commit_key_map, force_pick=force_pick)
+        except Exception:
+            # 遮罩打不开时必须让用户看到原因：否则表现就是"点了没反应"。
+            log.exception("打开按键映射编辑遮罩失败")
+            # 先把主窗口放回来，再弹错误框——否则父窗口还最小化着，
+            # 提示框会孤零零挂在桌面上。
+            self._restore_after_map_editor(restore_maximized)
+            QMessageBox.warning(
+                self, "按键映射",
+                "打开编辑遮罩失败，详见日志：\n"
+                f"{traceback.format_exc(limit=2)}")
+            target, saved, saved_name = None, None, ""
+        finally:
+            self.hotkeys.set_suspended(False)
+            self._apply_key_map_enabled()
+            self._restore_after_map_editor(restore_maximized)
+        if saved is None:
+            # 只选了窗口、没保存映射：绑定照样生效（下次进这个窗口的映射）
+            if target is not None and target != ref:
+                self._set_map_target(target, remember=True)
+                self._set_message(f"映射目标已切换：{target.describe()}")
+        else:
+            self._refresh_key_map_ui()
+            label = f"映射「{saved_name}」" if saved_name else f"{len(saved)} 条映射"
+            if self.config.get("key_map.enabled", False):
+                self._set_message(f"已保存{label}，映射已生效。")
+            else:
+                self._set_message(
+                    f"已保存{label}；勾选「启用按键映射」后生效。")
+        self._refresh_map_list()
+
+    def _restore_after_map_editor(self, maximized: bool) -> None:
+        """编辑遮罩关掉后把主窗口放回来（原来最大化就还原最大化）。
+
+        ``showNormal()`` 只会回到普通状态，所以最大化要单独走一次
+        ``showMaximized()``，否则用户会看到窗口"变小了"。
+        """
+        if maximized:
+            self.showMaximized()
+        else:
+            self.showNormal()
+        self.raise_()
+        self.activateWindow()
+
+    def _refresh_map_list(self) -> None:
+        """刷新左侧列表：maps 目录里所有窗口的映射（点一下即切换）。"""
+        if not hasattr(self, "page_keymap"):
+            return
+        entries = km.list_maps(self.config.base_dir)
+        stem = km.map_stem(self._map_target) if self._map_target is not None else ""
+        self.page_keymap.set_map_entries(entries, stem)
+
+    def _on_map_selected(self, stem: str) -> None:
+        """左侧列表里点了某个窗口：把映射目标切到它并载入它的映射。"""
+        for entry in km.list_maps(self.config.base_dir):
+            if entry.stem != stem:
+                continue
+            ref = entry.ref()
+            if ref is None:
+                return
+            self._set_map_target(ref, remember=True)
+            self._set_message(f"已切换到：{entry.display_name}（{entry.count} 条映射）")
+            return
+
+    def _on_delete_map(self, stem: str) -> None:
+        """删除某个窗口的整份映射（列表里的「删除此映射」）。"""
+        entries = {entry.stem: entry for entry in km.list_maps(self.config.base_dir)}
+        entry = entries.get(stem)
+        if entry is None:
+            self._refresh_map_list()
+            return
+        answer = ask_question(
+            self, "按键映射",
+            f"确定删除这个窗口的全部映射吗？\n\n{entry.display_name}"
+            f"（{entry.count} 条）\n\n删除后不可撤销。",
+            QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
+        if answer != QMessageBox.Yes:
+            return
+        if not km.delete_map(self.config.base_dir, stem):
+            self._on_error("映射删除失败（详见日志）。")
+            return
+        current = km.map_stem(self._map_target) if self._map_target is not None else ""
+        if current == stem:
+            # 删的就是当前目标：解绑并清空，避免界面还显示已删的映射
+            self._set_map_target(None, remember=True)
+        self._refresh_map_list()
+        self._set_message(f"已删除映射：{entry.display_name}")
+
+    def _commit_key_map(self, ref: ws.WindowRef,
+                        mappings: list, name: str = "") -> str:
+        """编辑遮罩的保存回调：校验 → 查冲突 → 写盘 → 立即生效。
+
+        ``name`` 是用户起的映射名称（可留空，留空时列表显示窗口标题）。
+
+        返回空串表示成功；返回非空串会被遮罩显示在面板上，且**不关闭**，
+        用户可以继续改（这样"撞了热键/点位没设"不会把一屏编辑全丢掉）。
+        """
+        key_map = km.KeyMap(mappings, name=name)
+        for mapping in key_map.items:
+            error = mapping.validate()
+            if error:
+                return f"「{mapping.display_key or '未命名'}」不合法：{error}"
+        conflicts = key_map.conflicts(self._hotkey_bindings())
+        if conflicts:
+            names = "、".join(
+                f"{km.combo_display(combo)}（{self._hotkey_name(action)}）"
+                for combo, action in conflicts)
+            return (f"这些键与全局热键冲突，映射永远不会触发：{names}。\n"
+                    "请换一个映射键，或先到设置页改掉那些热键。")
+        path = km.save_map(self.config.base_dir, ref, key_map)
+        if path is None:
+            return "保存失败：无法写入 maps 目录（详见日志）。"
+        self._map_target = ref
+        self.config.set_record_target(ref)
+        self.config.save()
+        self._key_map = key_map
+        self.key_mapper.set_target(ref)
+        self.key_mapper.set_map(key_map)
+        self.page_keymap.set_mappings(key_map.items)
+        self._keymap_resolve_ts = time.monotonic()
+        self._apply_key_map_enabled()
+        self._refresh_map_list()
+        log.info("按键映射已保存：%s → %s", ref.describe(), path)
+        return ""
+
+    def _on_key_map_enabled(self, checked: bool) -> None:
+        """映射总开关：勾选即落盘并生效（与快捷输入页同一原则）。"""
+        if checked:
+            if not get_backend().caps.window_scope:
+                self.page_keymap.set_enabled(False)
+                self._set_message("当前系统不支持窗口查询，按键映射不可用。")
+                return
+            if self._map_target is None:
+                self.page_keymap.set_enabled(False)
+                QMessageBox.information(
+                    self, "按键映射",
+                    "请先点「在窗口上编辑映射」指定要映射的窗口，"
+                    "再启用按键映射。")
+                return
+            if not self.hotkeys.exclusive:
+                self.page_keymap.set_enabled(False)
+                QMessageBox.information(
+                    self, "按键映射",
+                    "按键映射需要吞掉按键，只能在「热键独占模式」下工作。\n\n"
+                    "请到「设置」页开启独占模式后再启用映射。")
+                return
+        self.config.set("key_map.enabled", bool(checked))
+        self.config.save()
+        self._apply_key_map_enabled()
+        self.page_keymap.set_enabled(bool(checked))
+        self._update_keymap_status()
+        self._set_message("按键映射已启用。" if checked else "按键映射已关闭。")
+
+    def _on_keymap_tick(self) -> None:
+        """250ms 轮询：目标窗口还在不在、前台变了没有、失焦立刻松开鼠标。"""
+        if self._map_target is None:
+            return
+        mapper = self.key_mapper
+        if not mapper.handle:
+            # 窗口可能刚启动/重启：每 2 秒尝试重新找回一次，别每 tick 都枚举
+            if time.monotonic() - self._keymap_resolve_ts >= 2.0:
+                self._keymap_resolve_ts = time.monotonic()
+                if mapper.refresh_target():
+                    self._apply_key_map_enabled()
+                    self._refresh_key_map_ui(ready=True)
+            self._update_keymap_status()
+            return
+        if mapper.enabled:
+            if mapper.is_foreground():
+                self._keymap_aborted = False
+            elif not self._keymap_aborted:
+                # 失焦 → 立刻松开按着的鼠标键（长按/拖动做到一半切走窗口）
+                self._keymap_aborted = True
+                mapper.abort()
+        self._update_keymap_status()
+
+    def _update_keymap_status(self) -> None:
+        if not hasattr(self, "page_keymap"):
+            return
+        text = self.key_mapper.status_text()
+        if text != self._keymap_last_status:
+            self._keymap_last_status = text
+            self.page_keymap.set_status(text)
+
+    def _on_key_map_fired(self, text: str) -> None:
+        """一条映射执行完（映射线程 -> 主线程）：状态栏给一句反馈。"""
+        self._set_message(f"已执行映射：{text}")
+
     def start_recording(self, append: bool = False) -> None:
         """开始录制。
 
@@ -1117,6 +1676,25 @@ class MainWindow(WindowShell):
                 if not self._confirm_replace_for_record():
                     return
         player = self.config.get("player", {}) or {}
+        # 窗口限定录制：只有选了「指定窗口」才建判定器；建不出来就不开录，
+        # 绝不在"用户以为是限定录制、实际全屏录制"的状态下开跑。
+        scope = None
+        if self.radio_scope_window.isChecked():
+            ref = self._scope_target
+            if ref is None:
+                self._set_message("请先选择要录制的目标窗口。")
+                return
+            scope = ws.WindowScope(ref, strict=self.config.scope_strict)
+            if not scope.ready:
+                self._on_error(
+                    f"未找到目标窗口『{ref.display_name}』：可能已关闭或换了窗口，"
+                    "请重新选择，或把录制范围切回「全屏」。")
+                return
+        self.recorder.set_scope(scope)
+        self.poll_recorder.set_scope(scope)
+        # 窗口内录制 → 坐标存成"相对客户区"；全屏录制 → 屏幕绝对坐标
+        self._coord_space = (ws.COORD_SPACE_CLIENT if scope is not None
+                             else ws.COORD_SPACE_SCREEN)
         ok = self.recorder.start(
             min_interval_ms=int(player.get("move_min_interval_ms", 50)),
             min_distance_px=int(player.get("move_min_distance_px", 2)),
@@ -1216,6 +1794,10 @@ class MainWindow(WindowShell):
         self._record_timer.stop()
         self.recorder.stop()
         self.poll_recorder.stop()
+        # 本次录制的窗口范围到此结束，下一次开录重新判定
+        skipped = self.recorder.skipped_events
+        self.recorder.set_scope(None)
+        self.poll_recorder.set_scope(None)
         # 两通道事件都经 on_event 管线实时进入 _script_events，此处统一清洗：
         # 补全未释放按键、剔除停止热键、保证时间戳单调（sanitize 幂等）。
         self._flush_ui_buffers()
@@ -1243,11 +1825,14 @@ class MainWindow(WindowShell):
                 "可在下方勾选编辑，或直接回放。"
             )
         else:
-            self._set_message(
+            message = (
                 f"录制完成：共 {len(events)} 条事件、"
                 f"{len(self._script_steps)} 个步骤，时长 {duration / 1000:.2f} 秒。"
                 "可在下方勾选编辑，或直接回放。"
             )
+            if skipped:
+                message += f"（已忽略 {skipped} 条不在目标窗口内的操作）"
+            self._set_message(message)
 
     def toggle_recording_pause(self) -> None:
         """暂停/继续录制（对应 F11 或界面「暂停录制」按钮）。
@@ -1306,6 +1891,12 @@ class MainWindow(WindowShell):
             total = self.recorder.event_count + self.poll_recorder.event_count
             verb = "续录" if self._append_mode else "录制"
             text = f"正在{verb}… 本次已录 {elapsed:.1f} 秒 / {total} 条事件"
+            scope = self.recorder.scope
+            if scope is not None:
+                text += f" · 仅『{scope.ref.display_name}』"
+                skipped = self.recorder.skipped_events
+                if skipped:
+                    text += f"（已跳过 {skipped} 条不在该窗口的操作）"
             if get_backend().caps.elevation_check and not is_admin():
                 text += "（未以管理员运行：腾讯系界面可能录不到按键，请用管理员身份启动）"
             self.message_label.setText(text)
@@ -1314,6 +1905,106 @@ class MainWindow(WindowShell):
     # ==================================================================
     # 模式一：原速回放
     # ==================================================================
+    # ==================================================================
+    # 窗口限定回放：摆位 + 守门
+    # ==================================================================
+    def _ask_missing_target(self, ref: ws.WindowRef) -> str:
+        """脚本绑定的窗口找不到时问怎么办；返回 repick / fullscreen / cancel。"""
+        box = QMessageBox(self)
+        box.setWindowTitle("找不到目标窗口")
+        box.setIcon(QMessageBox.Warning)
+        box.setText(f"脚本绑定的窗口『{ref.display_name}』现在找不到。")
+        box.setInformativeText("可能是程序已关闭，或窗口标题变了。要怎么继续？")
+        repick = box.addButton("重新选择窗口", QMessageBox.AcceptRole)
+        full = box.addButton("本次按全屏回放", QMessageBox.DestructiveRole)
+        box.addButton("取消回放", QMessageBox.RejectRole)
+        box.setDefaultButton(repick)
+        box.exec()
+        clicked = box.clickedButton()
+        if clicked is repick:
+            return "repick"
+        if clicked is full:
+            return "fullscreen"
+        return "cancel"
+
+    def _prepare_scope_playback(self) -> bool:
+        """回放前的窗口准备：摆回录制时的几何 + 装守门。
+
+        返回 ``False`` 表示放弃本次回放（用户取消，或重新选择失败）。
+        脚本没有窗口绑定时直接返回 ``True``，一切与改动前一致。
+        """
+        if self._play_geometry is not None:
+            return True          # 已经摆好并装过守门，本轮回放沿用
+        self._teardown_scope_playback(restore=False)
+        ref = self._script_target
+        if ref is None:
+            return True
+        player_cfg = self.config.get("player", {}) or {}
+        info = ws.resolve(ref)
+        if info is None:
+            choice = self._ask_missing_target(ref)
+            if choice == "cancel":
+                return False
+            if choice == "fullscreen":
+                self._set_message(
+                    f"本次按全屏回放（脚本仍绑定『{ref.display_name}』）。")
+                return True
+            picked = pick_window(self, ref)
+            if picked is None:
+                return False
+            ref = picked
+            # 重新选择就是明确改变了绑定，界面与脚本一起跟着变
+            self._script_target = ref
+            self._scope_target = ref
+            self._scope_loading = True
+            try:
+                self.radio_scope_window.setChecked(True)
+            finally:
+                self._scope_loading = False
+            self._update_scope_row()
+            info = ws.resolve(ref)
+            if info is None:
+                self._on_error("重新选择的窗口已经不可用，请再试一次。")
+                return False
+
+        plan = ws.plan_geometry(info, ref)
+        self._play_geometry = plan
+        self.player.set_coord_offset(plan.offset_x, plan.offset_y)
+        if bool(player_cfg.get("scope_guard", True)):
+            scope = ws.WindowScope(ref, strict=self.config.scope_strict)
+            if scope.ready:
+                self._play_scope = scope
+                self.player.set_scope_gate(scope.accept_key)
+        self._set_message(plan.message)
+        return True
+
+    def _teardown_scope_playback(self, restore: bool = True) -> None:
+        """收尾：关守门、清坐标偏移、（可选）把窗口放回原位。"""
+        self.player.set_scope_gate(None)
+        self.player.set_coord_offset(0, 0)
+        self._play_scope = None
+        self._scope_wait_shown = False
+        if hasattr(self, "_scope_timer"):
+            self._scope_timer.stop()
+        plan, self._play_geometry = self._play_geometry, None
+        if (restore and plan is not None and plan.original_rect
+                and bool(self.config.get("player.scope_restore", True))):
+            # 回放是"替你把动作演一遍"，不该在桌面上留下一个被挪过的窗口
+            ws.set_window_rect(plan.handle, plan.original_rect, activate=False)
+
+    def _on_scope_tick(self) -> None:
+        """回放中定时检查守门状态，把"在等窗口"告诉用户。"""
+        waiting = self.state is State.REPLAYING and self.player.scope_waiting
+        if waiting and not self._scope_wait_shown:
+            self._scope_wait_shown = True
+            name = self._play_scope.ref.display_name if self._play_scope else "目标窗口"
+            self._set_message(
+                f"目标窗口『{name}』不在前台，回放已暂停等待。"
+                f"切回该窗口会自动继续，按停止键可终止。")
+        elif not waiting and self._scope_wait_shown:
+            self._scope_wait_shown = False
+            self._set_message("目标窗口已回到前台，继续回放…")
+
     def start_replay(self) -> None:
         """开始回放：模式一走时间轴，模式二提示使用热键单步。"""
         if self.state in (State.RECORDING, State.RECORD_PAUSED):
@@ -1327,6 +2018,10 @@ class MainWindow(WindowShell):
         events = self._current_events()
         if not events:
             self._set_message("没有可回放的内容，请先录制或载入脚本。")
+            return
+
+        # 窗口限定回放：摆位 + 守门（脚本无绑定则原样返回 True）
+        if not self._prepare_scope_playback():
             return
 
         if self.mode_combo.currentData() == MODE_STEP:
@@ -1353,6 +2048,8 @@ class MainWindow(WindowShell):
             self._set_message("回放启动失败。")
             return
         self._set_state(State.REPLAYING)
+        if self._play_scope is not None:
+            self._scope_timer.start(300)
         loop_note = self._loop_note()
         prefix = f"从第 {resume_step + 1} 步接着回放，" if resume_step else ""
         self._set_message(
@@ -1390,6 +2087,7 @@ class MainWindow(WindowShell):
         self._pending_highlights.clear()
         self._set_state(State.IDLE)
         self.event_list.highlight(-1)
+        self._teardown_scope_playback()
         prefix = f"已停止（已跑完 {rounds} 轮）。" if rounds > 1 else ""
         self._set_message(f"{prefix}回放已停止，执行指针已归零。")
         self._refresh_status()
@@ -1428,6 +2126,7 @@ class MainWindow(WindowShell):
             else:
                 self._set_message("回放完成。")
         self._pending_highlights.clear()
+        self._teardown_scope_playback()
         self._refresh_status()
 
     # ==================================================================
@@ -1440,6 +2139,12 @@ class MainWindow(WindowShell):
             return
         if not self._current_events():
             self._set_message("没有可执行的步骤，请先录制或载入脚本。")
+            return
+        if not self._prepare_scope_playback():
+            return
+        if not self.player.scope_ready:
+            self._set_message("目标窗口不在前台，这一步没有执行。"
+                              "切回目标窗口后再按一次。")
             return
         self._enter_step_mode()
         result = self.player.step_next()
@@ -1464,6 +2169,12 @@ class MainWindow(WindowShell):
             return
         if not self._current_events():
             self._set_message("没有可执行的步骤，请先录制或载入脚本。")
+            return
+        if not self._prepare_scope_playback():
+            return
+        if not self.player.scope_ready:
+            self._set_message("目标窗口不在前台，这一步没有执行。"
+                              "切回目标窗口后再按一次。")
             return
         self._enter_step_mode()
         result = self.player.step_prev()
@@ -1991,11 +2702,14 @@ class MainWindow(WindowShell):
             return None
         name = self.script_name() or path.stem
         try:
-            saved = ep.save_script(path, name, events)
+            saved = ep.save_script(path, name, events,
+                                   target_window=self._current_target_binding())
         except ep.ScriptError as exc:
             self._on_error(str(exc))
             return None
         self._current_script = saved
+        # 回放侧以"脚本自带绑定"为准：录完直接保存的这条路径也要同步过去
+        self._script_target = self._current_target_binding()
         self.is_dirty = False
         # 保存后文件名可能被清洗过（非法字符），以磁盘上的名字为准
         self.set_script_name(saved.stem, mark_dirty=False)
@@ -2077,6 +2791,24 @@ class MainWindow(WindowShell):
         self.player.load(self._script_events, name)
         self.event_list.set_steps(self._script_steps)
         self.set_script_name(name, mark_dirty=False)
+        # 窗口绑定跟随脚本：脚本带绑定就切到「指定窗口」并显示目标，
+        # 老脚本没有这个字段则回到「全屏」——这样原样保存也不会凭空多出字段。
+        # 例外：刚新建的空脚本（0 条事件）不动界面，否则用户选好的窗口
+        # 会被「新建脚本」这一步重置回全屏。
+        target = ws.WindowRef.from_dict(payload.get("target_window"))
+        self._script_target = target
+        self._coord_space = (target.coord_space if target is not None
+                             else ws.COORD_SPACE_SCREEN)
+        has_events = bool(payload.get("events"))
+        if target is not None or has_events:
+            self._scope_target = target
+            self._scope_loading = True
+            try:
+                self.radio_scope_window.setChecked(target is not None)
+                self.radio_scope_full.setChecked(target is None)
+            finally:
+                self._scope_loading = False
+            self._update_scope_row()
         self._current_script = Path(path)
         self.is_dirty = False
         self.config.set("last_script", str(path))
@@ -2743,6 +3475,11 @@ class MainWindow(WindowShell):
             self.btn_start_play.setText("继续回放")
         else:
             self.btn_start_play.setText("开始回放")
+        # 按键映射只在空闲时生效：录制/回放期间停用并松开按着的鼠标键
+        self._apply_key_map_enabled()
+        if hasattr(self, "page_keymap"):
+            self.page_keymap.set_editable(editing)
+            self._refresh_key_map_ui()
         self._refresh_status()
 
     #: (上一个状态, 新状态) -> 提示音键（见 core/sound.py）。停止录制不发声音。
@@ -3053,11 +3790,15 @@ class MainWindow(WindowShell):
         self.pages.setCurrentIndex(index)
         self.sidebar.set_active({
             PAGE_SCRIPTS: "library", PAGE_RECORD: "record",
-            PAGE_QUICK: "quick",
+            PAGE_QUICK: "quick", PAGE_KEYMAP: "keymap",
             PAGE_SETTINGS: "settings", PAGE_ABOUT: "about",
         }.get(index, "library"))
         if index == PAGE_SETTINGS:
             self.page_settings.load_from_config(self.config)
+        elif index == PAGE_KEYMAP:
+            # 进页面时按最新热键绑定重算冲突并刷新状态文本与窗口列表
+            self._refresh_map_list()
+            self._refresh_key_map_ui()
         elif index == PAGE_QUICK:
             # 刻意**不**在这里 load_from_config：快捷输入页是这几个字段唯一的
             # 写入方，重载只会把用户没保存的密码/热键改动静默清空。
@@ -3228,6 +3969,15 @@ class MainWindow(WindowShell):
             elif clicked is not discard_btn:
                 event.ignore()
                 return
+        # 按键映射收尾：先摘掉钩子里的映射回调，再停执行线程——把还按着的
+        # 鼠标键松开，别让用户"鼠标卡住"。
+        try:
+            self.hotkeys.set_key_map(None, None)
+            self._keymap_timer.stop()
+            self.key_mapper.clear()
+            self.key_mapper.runner.stop(timeout=1.0)
+        except Exception:  # pragma: no cover - 收尾失败不该阻止退出
+            log.debug("关闭按键映射失败", exc_info=True)
         try:
             self.hotkeys.stop()
         except Exception:  # pragma: no cover

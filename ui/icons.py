@@ -22,6 +22,7 @@ ICON_LIBRARY = "library"
 ICON_SETTINGS = "settings"
 ICON_ABOUT = "about"
 ICON_KEYBOARD = "keyboard"
+ICON_MAP = "map"
 ICON_BACK = "back"
 
 # 编辑工具栏图标
@@ -252,6 +253,23 @@ def _paint_keyboard(painter: QPainter, box: QRectF, pen: QPen,
     painter.restore()
 
 
+def _paint_map(painter: QPainter, box: QRectF, pen: QPen, color: QColor) -> None:
+    """按键映射：一个键帽 + 指向定位点的箭头。
+
+    画法刻意和「快捷输入」的整块键盘区分开：这里是单个键帽 + 一个定位十字，
+    表达"按一个键 = 点窗口里某个位置"。
+    """
+    painter.setPen(pen)
+    cap = QRectF(_r(box, 0.10, 0.16), _r(box, 0.62, 0.62))
+    painter.drawRoundedRect(cap, box.width() * 0.10, box.width() * 0.10)
+    # 键帽里的一个字符位（横条）
+    painter.drawLine(_r(box, 0.22, 0.39), _r(box, 0.50, 0.39))
+    # 指向右下角定位点
+    painter.drawLine(_r(box, 0.52, 0.50), _r(box, 0.76, 0.74))
+    painter.drawLine(_r(box, 0.76, 0.74), _r(box, 0.62, 0.72))
+    painter.drawLine(_r(box, 0.76, 0.74), _r(box, 0.74, 0.60))
+
+
 def _paint_back(painter: QPainter, box: QRectF, pen: QPen, color: QColor) -> None:
     """返回：左向箭头。"""
     painter.setPen(pen)
@@ -384,6 +402,7 @@ _DRAWERS = {
     ICON_SETTINGS: _paint_settings,
     ICON_ABOUT: _paint_about,
     ICON_KEYBOARD: _paint_keyboard,
+    ICON_MAP: _paint_map,
     ICON_BACK: _paint_back,
     ICON_CHECK_ALL: _paint_check_all,
     ICON_CHECK_NONE: _paint_check_none,

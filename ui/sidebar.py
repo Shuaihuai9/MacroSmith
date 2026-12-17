@@ -130,7 +130,9 @@ class IconButton(QWidget):
 class Sidebar(QWidget):
     """浅色导航侧边栏。
 
-    导航项顺序：回放与脚本 / 录制与步骤编辑 / **快捷输入** / 设置 / 关于。
+    导航项顺序：回放与脚本 / 录制与步骤编辑 / **按键映射** / 快捷输入 /
+    设置 / 关于。
+    按键映射是 2026-12-17 按用户要求上移到第三位（原来排在最后），
     快捷输入是 2026-11-13 从设置页里独立出来的一级页面——它有自己的一整套
     热键与设置，混在设置页里「一页只干一件事」就不成立了。
     回放没有独立页面（入口是录制页的按钮与全局热键），因此不单列一项。
@@ -139,6 +141,7 @@ class Sidebar(QWidget):
     record_clicked = Signal()
     library_clicked = Signal()
     quick_clicked = Signal()
+    keymap_clicked = Signal()
     settings_clicked = Signal()
     about_clicked = Signal()
 
@@ -165,6 +168,9 @@ class Sidebar(QWidget):
             "回放与脚本\n选择脚本 · 循环设置 · 开始/停止回放", self)
         self.btn_record = IconButton(
             icons.ICON_RECORD, "录制与步骤编辑\n录制 · 步骤列表 · 插入/编辑/批量操作", self)
+        # 按键映射：2026-12-17 按需求上移到第三位，紧跟录制页。
+        self.btn_keymap = IconButton(
+            icons.ICON_MAP, "按键映射\n窗口内一个键对应一个鼠标动作", self)
         # 提示里的按键由 MainWindow._refresh_sidebar_hints 按当前绑定重写，
         # 这里只给「还没绑定任何键」时的默认文案（**别再写死 F1–F4**）。
         self.btn_quick = IconButton(
@@ -175,6 +181,7 @@ class Sidebar(QWidget):
         self._buttons = {
             "library": self.btn_library,
             "record": self.btn_record,
+            "keymap": self.btn_keymap,
             "quick": self.btn_quick,
             "settings": self.btn_settings,
             "about": self.btn_about,
@@ -187,6 +194,7 @@ class Sidebar(QWidget):
         self.btn_record.clicked.connect(self.record_clicked.emit)
         self.btn_library.clicked.connect(self.library_clicked.emit)
         self.btn_quick.clicked.connect(self.quick_clicked.emit)
+        self.btn_keymap.clicked.connect(self.keymap_clicked.emit)
         self.btn_settings.clicked.connect(self.settings_clicked.emit)
         self.btn_about.clicked.connect(self.about_clicked.emit)
 

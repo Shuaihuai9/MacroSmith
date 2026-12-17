@@ -31,15 +31,18 @@ from PySide6.QtTest import QTest                                  # noqa: E402
 from PySide6.QtWidgets import QApplication, QDialog, QMessageBox  # noqa: E402
 
 from core import event_parser as ep                              # noqa: E402
+from core import key_map as km                                   # noqa: E402
 from core import quick_input as qi                               # noqa: E402
+from core import window_scope as ws                              # noqa: E402
 from core.config import DEFAULT_HOTKEYS, Config                   # noqa: E402
 from core.hotkey_hook import hook_supported                       # noqa: E402
 from core.hotkey_sets import (STANDARD_KEY, USER_PREFIX, find_set,  # noqa: E402
                               sets_dir)
 from core.player import MODE_STEP, MODE_TIMED                    # noqa: E402
 from ui import styles                                            # noqa: E402
-from ui.main_window import (PAGE_ABOUT, PAGE_LIBRARY, PAGE_RECORD,   # noqa: E402
-                            PAGE_SCRIPTS, PAGE_SETTINGS, MainWindow, State)
+from ui.main_window import (PAGE_ABOUT, PAGE_KEYMAP, PAGE_LIBRARY,   # noqa: E402
+                            PAGE_RECORD, PAGE_SCRIPTS, PAGE_SETTINGS,
+                            MainWindow, State)
 from utils.win_utils import WINDOW_TITLE                         # noqa: E402
 
 
@@ -2798,11 +2801,25 @@ class TestScriptsPageStructure:
         assert window.pages.currentIndex() == PAGE_SCRIPTS
         assert window.sidebar._buttons["library"].is_active
 
+    def test_about_lists_window_scope_and_key_mapping(self, window):
+        """关于页功能概览要写明窗口限定与按键映射（v1.3.0 新增两条）。"""
+        from PySide6.QtWidgets import QLabel
+
+        from ui.main_window import APP_VERSION
+
+        joined = "\n".join(label.text()
+                           for label in window.page_about.findChildren(QLabel))
+        assert APP_VERSION == "1.3.0"
+        assert f"版本：v{APP_VERSION}" in joined
+        assert "窗口限定录制" in joined
+        assert "窗口内按键映射" in joined
+
     def test_sidebar_order(self, window):
-        """侧边栏第一项应是「回放与脚本」（library）。"""
+        """侧边栏前两项是「回放与脚本」「录制」，第三项是「按键映射」。"""
         keys = list(window.sidebar._buttons.keys())
         assert keys[0] == "library", keys
         assert keys[1] == "record", keys
+        assert keys[2] == "keymap", keys
 
     def test_page_has_playback_controls(self, window):
         page = window.page_library
@@ -5018,3 +5035,388 @@ class TestHotkeySetNameDialog:
         assert slugify("我的热键") == "我的热键"
         assert slugify('a/b:c*?"') == "a_b_c___"
         assert slugify("   ") == ""
+
+
+# ===========================================================================
+# 按键映射（第三阶段）
+# ===========================================================================
+class TestKeyMapPage:
+    """映射页结构、保存落盘、冲突检查与录制期间自动停用。"""
+
+    _REF = ws.WindowRef(exe=r"C:\Apps\Game\game.exe",
+                        class_name="GameWindow", title="游戏")
+
+    def test_page_exists_at_last_index(self, window, qapp):
+        window._show_page(PAGE_KEYMAP)
+        _pump(qapp, 40)
+        assert PAGE_KEYMAP == 2, "按键映射在侧边栏第三位"
+        assert window.pages.currentIndex() == PAGE_KEYMAP
+        assert window.sidebar._buttons["keymap"].is_active
+        page = window.page_keymap
+        assert page.table.columnCount() == 6
+        for attr in ("chk_enabled", "btn_edit", "list_maps", "btn_new_window",
+                     "btn_delete_map", "lbl_target", "lbl_conflict"):
+            assert hasattr(page, attr), attr
+        assert page.chk_enabled.isChecked() is False, "出厂默认不抢占按键"
+        assert "编辑映射" in page.btn_edit.text()
+
+    def test_commit_writes_map_file(self, window, qapp, monkeypatch):
+        # 目标窗口可以暂时不在（保存映射不需要它活着）
+        monkeypatch.setattr(ws, "resolve", lambda *a, **k: None)
+        window._set_map_target(self._REF, remember=False)
+        error = window._commit_key_map(self._REF, [
+            km.KeyMapping(key="ctrl+j", kind=km.KIND_CLICK, x=0.5, y=0.5),
+            km.KeyMapping(key="ctrl+k", kind=km.KIND_SCROLL, amount=2),
+        ])
+        assert error == ""
+        path = km.map_path(window.config.base_dir, self._REF)
+        assert path.exists(), "保存后必须有映射文件"
+        loaded = km.load_map(window.config.base_dir, self._REF)
+        assert {m.key for m in loaded} == {"ctrl+j", "ctrl+k"}
+        assert {m.key for m in window.page_keymap.mappings()} == {"ctrl+j", "ctrl+k"}
+        # 左侧窗口列表要立刻出现这一条（切换不同窗口的映射靠它）
+        assert window.page_keymap.list_maps.count() == 1
+        assert (window.page_keymap.list_maps.item(0).data(Qt.UserRole)
+                == km.map_stem(self._REF))
+
+    def test_switch_map_by_list(self, window, qapp, monkeypatch):
+        """左侧列表点另一个窗口：目标与其映射一起切过去。"""
+        monkeypatch.setattr(ws, "resolve", lambda *a, **k: None)
+        other = ws.WindowRef(exe=r"C:\Apps\Notepad\notepad.exe",
+                             class_name="Notepad", title="记事本")
+        km.save_map(window.config.base_dir, self._REF,
+                    km.KeyMap([km.KeyMapping(key="j"), km.KeyMapping(key="k")]))
+        km.save_map(window.config.base_dir, other,
+                    km.KeyMap([km.KeyMapping(key="f2")]))
+        window._refresh_map_list()
+        assert window.page_keymap.list_maps.count() == 2
+        window._on_map_selected(km.map_stem(other))
+        assert window._map_target.class_name == "Notepad"
+        assert len(window.page_keymap.mappings()) == 1
+        assert window.page_keymap.mappings()[0].key == "f2"
+
+    def test_delete_map_from_list(self, window, qapp, monkeypatch):
+        monkeypatch.setattr(ws, "resolve", lambda *a, **k: None)
+        km.save_map(window.config.base_dir, self._REF,
+                    km.KeyMap([km.KeyMapping(key="j")]))
+        window._refresh_map_list()
+        monkeypatch.setattr(QMessageBox, "question",
+                            staticmethod(lambda *a, **k: QMessageBox.Yes))
+        window._on_delete_map(km.map_stem(self._REF))
+        assert window.page_keymap.list_maps.count() == 0
+        assert not km.map_path(window.config.base_dir, self._REF).exists()
+
+    def test_conflict_with_function_hotkey_blocks_save(self, window, qapp,
+                                                       monkeypatch):
+        """``f9`` 默认是「停止录制」的全局热键，映射撞上它必须拒绝保存。"""
+        monkeypatch.setattr(ws, "resolve", lambda *a, **k: None)
+        window._set_map_target(self._REF, remember=False)
+        error = window._commit_key_map(self._REF, [km.KeyMapping(key="f9")])
+        assert "停止录制" in error
+        assert not km.map_path(window.config.base_dir, self._REF).exists(), \
+            "冲突未解决时不允许静默保存"
+        # 页面上也要标红说明
+        window.page_keymap.set_conflicts([("f9", "停止录制")])
+        assert window.page_keymap.lbl_conflict.isHidden() is False
+        assert "停止录制" in window.page_keymap.lbl_conflict.text()
+
+    def test_mapping_disabled_while_recording(self, window, qapp):
+        window.key_mapper.set_enabled(True)
+        window._set_state(State.RECORDING)
+        _pump(qapp, 30)
+        assert window.key_mapper.enabled is False, "录制期间映射必须停用"
+        assert window.page_keymap.btn_edit.isEnabled() is False
+        window._set_state(State.IDLE)
+        _pump(qapp, 30)
+        assert window.page_keymap.btn_edit.isEnabled() is True
+
+    def test_enable_requires_bound_target(self, window, qapp):
+        """没绑窗口就勾开关：自动退回未勾选状态。"""
+        window.page_keymap.chk_enabled.setChecked(True)
+        _pump(qapp, 30)
+        assert window.page_keymap.chk_enabled.isChecked() is False
+        assert window.config.get("key_map.enabled", False) is False
+
+    def test_editor_minimizes_main_window_then_restores(self, window, qapp,
+                                                        monkeypatch):
+        """点「在窗口上编辑映射」时主窗口先最小化，编辑结束再恢复。"""
+        from ui import main_window as mw
+
+        seen: dict = {}
+
+        def fake_editor(parent, target, mappings, hotkeys, labels, name="",
+                        validator=None, force_pick=False):
+            seen["parent"] = parent
+            seen["minimized"] = window.isMinimized()
+            return None, None, ""
+
+        monkeypatch.setattr(mw, "edit_key_map", fake_editor)
+        window.show()
+        _pump(qapp, 30)
+        window._open_key_map_editor(False)
+        assert seen.get("parent") is None, \
+            "遮罩不能挂在主窗口下：主窗口最小化会把它一起藏掉"
+        assert seen.get("minimized") is True, "打开遮罩前主窗口应已最小化"
+        assert window.isMinimized() is False, "编辑结束后主窗口要恢复显示"
+
+
+class TestMapEditorOverlay:
+    """编辑遮罩：逻辑坐标取点比例、表单加入列表、退出不改调用方数据。"""
+
+    def _overlay(self):
+        from ui.map_editor import MapEditorOverlay
+        overlay = MapEditorOverlay(None, None, [], {}, {})
+        # 绕开真实窗口枚举：直接给定客户区（逻辑坐标 0,0,1000,800）
+        from PySide6.QtCore import QRect
+        overlay._client_logical = lambda: QRect(0, 0, 1000, 800)  # noqa: SLF001
+        overlay._target = ws.WindowRef(exe="game.exe", class_name="GameWindow")
+        overlay._enter_edit_mode()  # noqa: SLF001
+        return overlay
+
+    def test_ratio_inside_and_outside(self, qapp):
+        overlay = self._overlay()
+        try:
+            from PySide6.QtCore import QPoint
+            # 遮罩几何原点不一定是 0，用全局坐标反推窗口内坐标
+            local = overlay.mapFromGlobal(QPoint(250, 200))
+            ratio = overlay._ratio_at(local)  # noqa: SLF001
+            assert ratio is not None
+            assert abs(ratio[0] - 0.25) < 0.01
+            assert abs(ratio[1] - 0.25) < 0.01
+            outside = overlay.mapFromGlobal(QPoint(1200, 200))
+            assert overlay._ratio_at(outside) is None  # noqa: SLF001
+        finally:
+            overlay.deleteLater()
+
+    def test_commit_mapping_adds_to_list(self, qapp):
+        overlay = self._overlay()
+        try:
+            overlay._pending_start = (0.5, 0.5)  # noqa: SLF001
+            overlay._edit_key.set_combo("ctrl+j")
+            overlay._on_commit_mapping()  # noqa: SLF001
+            assert len(overlay._mappings) == 1  # noqa: SLF001
+            assert overlay._mappings[0].key == "ctrl+j"  # noqa: SLF001
+            assert overlay._list.count() == 1  # noqa: SLF001
+        finally:
+            overlay.deleteLater()
+
+    def test_commit_rejects_hotkey_conflict(self, qapp):
+        from ui.map_editor import MapEditorOverlay
+        overlay = MapEditorOverlay(None, None, [], {"record_stop": "f9"},
+                                   {"record_stop": "停止录制"})
+        overlay._client_logical = lambda: None  # noqa: SLF001
+        overlay._target = ws.WindowRef(exe="game.exe", class_name="GameWindow")
+        overlay._enter_edit_mode()  # noqa: SLF001
+        try:
+            overlay._pending_start = (0.5, 0.5)  # noqa: SLF001
+            overlay._edit_key.set_combo("f9")  # noqa: SLF001
+            overlay._on_commit_mapping()  # noqa: SLF001
+            assert overlay._mappings == []  # noqa: SLF001
+            assert "停止录制" in overlay._lbl_error.text()  # noqa: SLF001
+        finally:
+            overlay.deleteLater()
+
+    def test_escape_is_not_an_exit_shortcut(self, qapp):
+        """Esc 不能绑定退出：编辑态与捕获态都不得关闭遮罩。"""
+        from PySide6.QtCore import QEvent, Qt
+        from PySide6.QtGui import QKeyEvent
+        from ui.map_editor import MapEditorOverlay
+
+        esc = QKeyEvent(QEvent.KeyPress, Qt.Key_Escape, Qt.NoModifier)
+        overlay = self._overlay()
+        exited: list[str] = []
+        rejected: list[str] = []
+        try:
+            overlay._on_exit = lambda: exited.append("exit")  # noqa: SLF001
+            overlay.reject = lambda: rejected.append("reject")
+            overlay.keyPressEvent(esc)
+            assert exited == [], "编辑态按 Esc 不允许触发退出"
+            assert rejected == [], "编辑态按 Esc 不允许关闭遮罩"
+            assert overlay._edit_mode is True  # noqa: SLF001
+        finally:
+            overlay.deleteLater()
+
+        capture = MapEditorOverlay(None, None, [], {}, {})
+        try:
+            capture.reject = lambda: rejected.append("reject")
+            capture.keyPressEvent(esc)
+            assert rejected == [], "捕获态按 Esc 也不允许关闭遮罩"
+        finally:
+            capture.deleteLater()
+
+    def test_escape_can_be_captured_as_trigger(self, qapp):
+        """Esc 可以作为映射键：录入到触发键框，且遮罩/编辑器都不退出。"""
+        from PySide6.QtCore import QEvent, Qt
+        from PySide6.QtGui import QKeyEvent
+
+        overlay = self._overlay()
+        try:
+            overlay._edit_key.setFocus()  # noqa: SLF001
+            overlay._edit_key.keyPressEvent(  # noqa: SLF001
+                QKeyEvent(QEvent.KeyPress, Qt.Key_Escape, Qt.NoModifier))
+            assert overlay._edit_key.combo() == "escape"  # noqa: SLF001
+            assert overlay._edit_mode is True  # noqa: SLF001
+
+            overlay._pending_start = (0.5, 0.5)  # noqa: SLF001
+            overlay._on_commit_mapping()  # noqa: SLF001
+            assert overlay._lbl_error.text() == ""  # noqa: SLF001
+            assert overlay._mappings[-1].key == "escape"  # noqa: SLF001
+        finally:
+            overlay.deleteLater()
+
+    def test_repick_returns_to_capture_mode(self, qapp):
+        """点「重新选择窗口」回到选窗口状态，且不丢已编辑的列表。"""
+        overlay = self._overlay()
+        try:
+            overlay._mappings.append(km.KeyMapping(key="j"))  # noqa: SLF001
+            overlay._start_repick()  # noqa: SLF001
+            assert overlay._edit_mode is False  # noqa: SLF001
+            assert overlay._panel.isVisible() is False  # noqa: SLF001
+            assert len(overlay._mappings) == 1  # noqa: SLF001
+        finally:
+            overlay.deleteLater()
+
+    def test_right_click_does_not_exit_edit_mode(self, qapp):
+        """编辑态右键也不能退出：出口只有面板上的「退出编辑」。"""
+        from PySide6.QtCore import QEvent, QPoint, QPointF, Qt
+        from PySide6.QtGui import QMouseEvent
+
+        overlay = self._overlay()
+        exited: list[str] = []
+        try:
+            overlay._on_exit = lambda: exited.append("exit")  # noqa: SLF001
+            click = QMouseEvent(QEvent.MouseButtonPress, QPointF(QPoint(400, 300)),
+                                QPointF(QPoint(400, 300)), Qt.RightButton,
+                                Qt.RightButton, Qt.NoModifier)
+            overlay.mousePressEvent(click)
+            assert exited == [], "右键不允许触发退出"
+            assert overlay._edit_mode is True  # noqa: SLF001
+        finally:
+            overlay.deleteLater()
+
+    def test_drag_moves_mapping_instead_of_adding_point(self, qapp):
+        """拖住已有的圈 = 移动它，不会在旁边又新建一个点。"""
+        from PySide6.QtCore import QEvent, QPoint, QPointF, Qt
+        from PySide6.QtGui import QMouseEvent
+        from core import key_map as km
+
+        overlay = self._overlay()
+        try:
+            overlay._mappings = [km.KeyMapping(key="j", kind=km.KIND_CLICK,  # noqa: SLF001
+                                               x=0.5, y=0.5)]
+            overlay._refresh_list()  # noqa: SLF001
+            start = overlay.mapFromGlobal(QPoint(500, 400))
+            target = overlay.mapFromGlobal(QPoint(250, 200))
+            overlay.mousePressEvent(QMouseEvent(
+                QEvent.MouseButtonPress, QPointF(start), QPointF(start),
+                Qt.LeftButton, Qt.LeftButton, Qt.NoModifier))
+            overlay.mouseMoveEvent(QMouseEvent(
+                QEvent.MouseMove, QPointF(target), QPointF(target),
+                Qt.NoButton, Qt.LeftButton, Qt.NoModifier))
+            overlay.mouseReleaseEvent(QMouseEvent(
+                QEvent.MouseButtonRelease, QPointF(target), QPointF(target),
+                Qt.LeftButton, Qt.NoButton, Qt.NoModifier))
+            assert len(overlay._mappings) == 1, "拖动已有圈不应额外新建点"  # noqa: SLF001
+            moved = overlay._mappings[0]  # noqa: SLF001
+            assert abs(moved.x - 0.25) < 0.01 and abs(moved.y - 0.25) < 0.01, \
+                f"拖动后应为 (0.25, 0.25)，实际 ({moved.x:.3f}, {moved.y:.3f})"
+        finally:
+            overlay.deleteLater()
+
+    def test_name_is_passed_to_saved_map(self, qapp):
+        """映射可以命名：名称随「完成编辑」交给保存回调，并回传给调用方。"""
+        from ui.map_editor import MapEditorOverlay
+
+        captured: list[tuple] = []
+        overlay = MapEditorOverlay(
+            None, None, [], {}, {}, "",
+            lambda ref, items, name: captured.append((ref, items, name)) or "")
+        overlay._client_logical = lambda: None  # noqa: SLF001
+        overlay._target = ws.WindowRef(exe="game.exe", class_name="GameWindow")
+        overlay._enter_edit_mode()  # noqa: SLF001
+        try:
+            overlay._edit_name.setText("  我的技能映射  ")  # noqa: SLF001
+            overlay._on_finish()  # noqa: SLF001
+            assert captured and captured[0][2] == "我的技能映射", "名称必须去掉两端空白"
+            assert overlay.result_name == "我的技能映射"  # noqa: SLF001
+        finally:
+            overlay.deleteLater()
+
+
+# ===========================================================================
+# 严格模式开关（第四阶段）
+# ===========================================================================
+class TestVisualConsistency:
+    """2026-12-17：单选框与复选框同一套指示器；小字统一一种范式。"""
+
+    def test_toggle_and_hint_styles_are_unified(self):
+        from ui import styles
+
+        qss = styles.build_stylesheet()
+        assert "QCheckBox::indicator, QRadioButton::indicator" in qss, \
+            "单选框必须复用复选框的方形指示器"
+        assert "#Hint, #Muted" in qss, "小字（Hint / Muted）必须共用同一套样式"
+        assert f"color: {styles.TEXT_SECONDARY}" in qss
+        assert styles.TEXT_MUTED != "#A6A6A6", "弱提示色已加深，不能退回浅灰"
+
+
+class TestChineseDialogs:
+    """2026-12-17：不允许再出现英文 Yes / No 标准按钮。"""
+
+    def test_exit_confirm_uses_chinese_buttons(self, qapp, monkeypatch):
+        from PySide6.QtWidgets import QMessageBox
+
+        from core import key_map as km
+        from ui.map_editor import MapEditorOverlay
+
+        overlay = MapEditorOverlay(None, None, [], {}, {})
+        overlay._mappings = [km.KeyMapping(key="j", x=0.5, y=0.5)]  # noqa: SLF001
+        try:
+            seen: dict = {}
+
+            def fake_exec(box):
+                seen["texts"] = [button.text() for button in box.buttons()]
+                return 0
+
+            monkeypatch.setattr(QMessageBox, "exec", fake_exec)
+            overlay._on_exit()  # noqa: SLF001
+            assert set(seen["texts"]) == {"退出编辑", "继续编辑"}, seen
+        finally:
+            overlay.deleteLater()
+
+    def test_qt_standard_buttons_are_chinese(self, qapp):
+        import main as entry
+        from PySide6.QtWidgets import QMessageBox
+
+        entry._install_qt_translator(qapp)  # noqa: SLF001
+        box = QMessageBox(QMessageBox.Question, "t", "t",
+                          QMessageBox.Yes | QMessageBox.No)
+        assert "是" in box.button(QMessageBox.Yes).text(), "标准按钮必须是中文"
+
+
+class TestScopeStrictUI:
+    def test_default_hidden_in_fullscreen(self, window, qapp):
+        window._show_page(PAGE_RECORD)
+        window.radio_scope_full.setChecked(True)
+        _pump(qapp, 20)
+        assert window.chk_scope_strict.isHidden() is True, "全屏录制时不需要严格模式"
+
+    def test_reflects_config_and_writes(self, window, qapp):
+        window._scope_target = ws.WindowRef(exe="game.exe", class_name="Game",
+                                            title="游戏")
+        window.radio_scope_window.setChecked(True)
+        _pump(qapp, 20)
+        assert window.chk_scope_strict.isHidden() is False
+        window.chk_scope_strict.setChecked(True)
+        assert window.config.scope_strict is True
+        assert window.config.get("player.scope_strict") is True
+        window.chk_scope_strict.setChecked(False)
+        assert window.config.scope_strict is False
+
+    def test_restores_from_config(self, window, qapp):
+        window.config.set("player.scope_strict", True)
+        window._scope_target = ws.WindowRef(exe="game.exe", class_name="Game",
+                                            title="游戏")
+        window.radio_scope_window.setChecked(True)
+        window._restore_scope_ui()
+        assert window.chk_scope_strict.isChecked() is True

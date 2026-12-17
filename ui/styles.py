@@ -27,8 +27,8 @@ SIDEBAR_HOVER = "#E8E8EA"    # 侧边栏按钮悬停
 SIDEBAR_ACTIVE = "#E4E8FB"   # 侧边栏按钮激活底色
 
 TEXT = "#1A1A1A"             # 主文字（深灰黑）
-TEXT_SECONDARY = "#7A7A7A"   # 次要文字（中灰）
-TEXT_MUTED = "#A6A6A6"       # 更弱的提示文字
+TEXT_SECONDARY = "#7A7A7A"   # 次要文字 / 所有「小字」统一用这个（2026-12-17）
+TEXT_MUTED = "#8C8C8C"       # 弱提示文字（原 #A6A6A6 太浅看不清，已加深）
 BORDER = "#EAEAEA"           # 分割线 / 边框
 BORDER_STRONG = "#DCDCDC"    # 需要更明显时的边框
 HOVER_BG = "#F2F2F3"         # 通用悬停背景
@@ -143,14 +143,11 @@ QMainWindow {{
     color: {TEXT};
     background: transparent;
 }}
-#Hint {{
+/* 小字统一一种范式（2026-12-17）：Hint / Muted 都是 12px + TEXT_SECONDARY。
+   Muted 原来 11px + #A6A6A6，和 Hint 摆在一起深浅不一，用户反馈「小字太浅」。 */
+#Hint, #Muted {{
     color: {TEXT_SECONDARY};
     font-size: 12px;
-    background: transparent;
-}}
-#Muted {{
-    color: {TEXT_MUTED};
-    font-size: 11px;
     background: transparent;
 }}
 #StatusLabel {{
@@ -160,7 +157,7 @@ QMainWindow {{
 }}
 #StatusHint {{
     color: {TEXT_SECONDARY};
-    font-size: 11px;
+    font-size: 12px;
     background: transparent;
 }}
 #StepProgress {{
@@ -496,26 +493,30 @@ QToolButton#NumberFieldUp:pressed, QToolButton#NumberFieldDown:pressed {{
 QToolButton#NumberFieldUp:disabled, QToolButton#NumberFieldDown:disabled {{
     color: #C9C9C9;
 }}
-QCheckBox {{
+/* 开关类控件（复选框 / 单选框）统一同一套方形指示器（2026-12-17）。
+   原来单选框是 15px 圆形 + 选中 4px 粗环，跟同一行里的方形复选框放在一起
+   像两套控件（用户反馈「跟其他的范式不一样」）。现在两者尺寸、圆角、配色
+   完全一致，单选题的性质由 QButtonGroup 保证，不靠外形区分。 */
+QCheckBox, QRadioButton {{
     background: transparent;
     spacing: 7px;
     color: {TEXT};
 }}
-QCheckBox::indicator {{
+QCheckBox::indicator, QRadioButton::indicator {{
     width: 15px;
     height: 15px;
     border: 1px solid {BORDER_STRONG};
     border-radius: 4px;
     background: {CARD};
 }}
-QCheckBox::indicator:hover {{
+QCheckBox::indicator:hover, QRadioButton::indicator:hover {{
     border-color: {ACCENT};
 }}
-QCheckBox::indicator:checked {{
+QCheckBox::indicator:checked, QRadioButton::indicator:checked {{
     background: {ACCENT};
     border-color: {ACCENT};
 }}
-QCheckBox::indicator:disabled {{
+QCheckBox::indicator:disabled, QRadioButton::indicator:disabled {{
     background: #F2F2F2;
     border-color: {BORDER};
 }}
@@ -698,7 +699,7 @@ QDialogButtonBox QPushButton {{
     padding: 6px 18px;
 }}
 QDialog QLabel#Hint, QDialog QLabel#Muted {{
-    color: {TEXT_MUTED};
+    color: {TEXT_SECONDARY};
 }}
 QMessageBox {{
     background: {CARD};

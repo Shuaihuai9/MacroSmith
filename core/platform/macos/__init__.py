@@ -63,9 +63,53 @@ class MacClipboard:
             return ""
 
 
+class MacWindows:
+    """窗口查询占位实现。
+
+    窗口限定录制 / 回放 / 按键映射是 Windows 侧先落地的能力，macOS 上
+    能力位 ``window_scope`` 为 ``False``，界面据此灰显与提示。
+    这一层先把契约补齐（返回空值），等真正排期到 macOS 再实现，
+    避免在 Windows 上先写一份无法验证的 CGWindowList 逻辑。
+    """
+
+    def list_windows(self, exclude_pid: int = 0) -> list:
+        return []
+
+    def info(self, handle: int) -> Optional[dict]:
+        return None
+
+    def foreground(self) -> int:
+        return 0
+
+    def window_at(self, x: int, y: int) -> int:
+        return 0
+
+    def root(self, handle: int) -> int:
+        return 0
+
+    def pid(self, handle: int) -> int:
+        return 0
+
+    def client_origin(self, handle: int):
+        return None
+
+    def set_rect(self, handle: int, rect, activate: bool = True) -> bool:
+        return False
+
+    def activate(self, handle: int) -> bool:
+        return False
+
+    def monitors(self) -> list:
+        return []
+
+
 def _make_hotkey(on_hotkey: Callable[[int], None],
-                 should_block: Optional[Callable[[int], bool]] = None
+                 should_block: Optional[Callable[[int], bool]] = None,
+                 map_key: Optional[Callable[[int, int], bool]] = None,
+                 on_mapped: Optional[Callable[[int, int], None]] = None
                  ) -> MacHotkey:
+    # 窗口内按键映射依赖 ``window_scope`` 能力（macOS 为 False），这里收下
+    # 参数只为签名一致；映射层永远不会在 macOS 上被启用。
     return MacHotkey(on_hotkey=on_hotkey, should_block=should_block)
 
 
@@ -89,6 +133,7 @@ def build_caps() -> Capabilities:
         click_first_for_focus=True,
         multi_monitor=True,
         poll_recording=False,
+        window_scope=False,
         cursor_in_window=False,
         clipboard=True,
         script_coords_portable=False,
@@ -102,6 +147,7 @@ def create() -> Backend:
         caps=build_caps(),
         injector=injector,
         screen=MacScreen(injector),
+        windows=MacWindows(),
         audio=MacAudio(),
         secret=MacSecret(),
         shell=MacShell(),

@@ -90,6 +90,60 @@ class Recorder:
         #: 用户按 F9 停录制时，这个按键本身不应该出现在脚本里，
         #: 否则回放到最后会「用脚本按 F9」，把下一段录制也停掉。
         self.ignored_keys: set[str] = set(DEFAULT_IGNORED_KEYS)
+        #: 窗口限定录制的判定器（:class:`core.window_scope.WindowScope`）。
+        #: ``None`` 表示全屏录制，行为与改动前完全一致。
+        self._scope: Any = None
+
+    def set_scope(self, scope: Any) -> None:
+        """设置窗口归属判定器；传 ``None`` 恢复全屏录制。"""
+        self._scope = scope
+
+    @property
+    def scope(self) -> Any:
+        return self._scope
+
+    @property
+    def skipped_events(self) -> int:
+        """被窗口范围过滤掉的事件数（0 表示没有过滤或没有跳过）。"""
+        scope = self._scope
+        return int(getattr(scope, "skipped", 0) or 0) if scope is not None else 0
+
+    def _scope_accept_mouse(self, x: int, y: int) -> bool:
+        """鼠标类事件是否属于目标窗口（全屏录制时恒为 True）。"""
+        scope = self._scope
+        if scope is None:
+            return True
+        try:
+            return bool(scope.accept_mouse(x, y))
+        except Exception:  # pragma: no cover - 判定异常时放行，不吞录制
+            log.debug("窗口判定异常，按放行处理", exc_info=True)
+            return True
+
+    def _scope_accept_key(self) -> bool:
+        """键盘事件是否属于目标窗口（全屏录制时恒为 True）。"""
+        scope = self._scope
+        if scope is None:
+            return True
+        try:
+            return bool(scope.accept_key())
+        except Exception:  # pragma: no cover
+            log.debug("窗口判定异常，按放行处理", exc_info=True)
+            return True
+
+    def _scope_local(self, x: int, y: int) -> tuple[int, int]:
+        """屏幕坐标 → 目标窗口内的相对坐标（全屏录制时原样返回）。
+
+        相对坐标是"窗口限定录制"的核心：脚本不再记窗口在桌面上的位置，
+        回放时窗口挪到哪儿都点得准。
+        """
+        scope = self._scope
+        if scope is None:
+            return (x, y)
+        try:
+            return scope.to_local(x, y)
+        except Exception:  # pragma: no cover
+            log.debug("坐标换算异常，按原坐标记录", exc_info=True)
+            return (x, y)
 
     # ------------------------------------------------------------------
     # 状态
@@ -294,6 +348,12 @@ class Recorder:
         try:
             if self._skip():
                 return
+            if not self._scope_accept_mouse(x, y):
+                # 拒绝时清空移动基线：否则回到窗口内的第一帧会因为
+                # "同坐标"或"位移太小"被抖动过滤静默吞掉，轨迹开头缺一段。
+                self._last_move = None
+                return
+            x, y = self._scope_local(x, y)
             now = time.monotonic()
             if self._last_move is not None:
                 last_t, last_x, last_y = self._last_move
@@ -317,6 +377,9 @@ class Recorder:
         try:
             if self._skip():
                 return
+            if not self._scope_accept_mouse(x, y):
+                return
+            x, y = self._scope_local(x, y)
             self._append(ep.make_click_event(
                 self._stamp(),
                 "press" if pressed else "release",
@@ -331,6 +394,9 @@ class Recorder:
         try:
             if self._skip():
                 return
+            if not self._scope_accept_mouse(x, y):
+                return
+            x, y = self._scope_local(x, y)
             self._append(ep.make_scroll_event(self._stamp(), dx, dy, x, y))
         except Exception as exc:  # pragma: no cover
             self._notify_error(f"处理鼠标滚轮事件出错：{exc}")
@@ -352,6 +418,8 @@ class Recorder:
         try:
             if self._skip():
                 return
+            if not self._scope_accept_key():
+                return
             token, vk = key_to_token(key)
             if self._is_ignored(token, vk):
                 return
@@ -362,6 +430,8 @@ class Recorder:
     def _handle_release(self, key: Any, injected: bool = False) -> None:
         try:
             if self._skip():
+                return
+            if not self._scope_accept_key():
                 return
             token, vk = key_to_token(key)
             if self._is_ignored(token, vk):

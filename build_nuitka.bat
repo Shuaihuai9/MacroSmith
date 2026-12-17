@@ -52,8 +52,8 @@ echo.
   --include-package=pynput ^
   --company-name=Shuaihuai9 ^
   --product-name=MacroSmith ^
-  --file-version=1.2.0 ^
-  --product-version=1.2.0 ^
+  --file-version=1.3.0 ^
+  --product-version=1.3.0 ^
   --file-description="MacroSmith macro tool" ^
   --assume-yes-for-downloads ^
   --remove-output ^

@@ -87,6 +87,8 @@ LOOP_MODES: tuple[str, ...] = (LOOP_NONE, LOOP_FIXED, LOOP_INFINITE)
 _LOOP_GAP_MS = 120
 #: 事件时间跨度接近 0 时的兜底跨度，防止无限循环把 CPU 占满
 _MIN_LOOP_SPAN_MS = 50
+#: 窗口守门的轮询间隔（毫秒）：既够灵敏，又不至于空转烧 CPU
+_SCOPE_POLL_MS = 50
 #: 固定轮数的取值范围
 MIN_LOOP_COUNT = 1
 MAX_LOOP_COUNT = 9999
@@ -166,6 +168,88 @@ class MacroPlayer:
         self._last_move: Optional[tuple[int, int]] = None   # 指针已知位置（去重移动）
         #: 最后一次真实注入移动的时刻（monotonic），用于按下前的落定延时
         self._last_move_ts = 0.0
+
+        # 窗口限定回放
+        #: 坐标平移量（窗口几何还原失败时的降级方案）
+        self._coord_offset: tuple[int, int] = (0, 0)
+        #: 每条事件注入前的窗口守门：返回 False 表示目标窗口现在不在前台
+        self._scope_gate: Optional[Callable[[], bool]] = None
+        #: 守门等待状态（界面据此显示「等待目标窗口…」）
+        self._scope_waiting = False
+        #: 守门状态变化回调：``(waiting: bool) -> None``
+        self._on_scope_wait: Optional[Callable[[bool], None]] = None
+
+    # ==================================================================
+    # 窗口限定回放
+    # ==================================================================
+    @property
+    def coord_offset(self) -> tuple[int, int]:
+        return self._coord_offset
+
+    def set_coord_offset(self, dx: int = 0, dy: int = 0) -> None:
+        """设置坐标平移量（回放注入时叠加到所有鼠标坐标上）。"""
+        try:
+            self._coord_offset = (int(dx), int(dy))
+        except (TypeError, ValueError):
+            self._coord_offset = (0, 0)
+        self._coord_warned = False
+
+    def set_scope_gate(self, gate: Optional[Callable[[], bool]] = None,
+                       on_wait: Optional[Callable[[bool], None]] = None) -> None:
+        """设置窗口守门。
+
+        ``gate`` 返回 False 时：模式一在原地等待（等待时长计入暂停偏移，
+        恢复后节奏不乱、不会把积压的事件一次性补发），模式二拒绝执行该步。
+        传 ``None`` 即关闭守门，行为与改动前一致。
+        """
+        self._scope_gate = gate
+        self._on_scope_wait = on_wait
+        self._scope_waiting = False
+
+    @property
+    def scope_waiting(self) -> bool:
+        """是否正卡在「等待目标窗口回到前台」。"""
+        return self._scope_waiting
+
+    @property
+    def scope_ready(self) -> bool:
+        """当前是否满足守门条件（没有守门时恒为 True）。"""
+        return self._scope_ready()
+
+    def _scope_ready(self) -> bool:
+        gate = self._scope_gate
+        if gate is None:
+            return True
+        try:
+            return bool(gate())
+        except Exception:  # pragma: no cover - 判定异常按放行
+            log.debug("守门判定异常，按放行处理", exc_info=True)
+            return True
+
+    def _hold_for_scope(self) -> float:
+        """阻塞到守门放行为止，返回等待时长（秒）。"""
+        start = time.monotonic()
+        self._set_scope_waiting(True)
+        try:
+            while (not self._stop_requested and self._replaying
+                   and not self._paused and not self._scope_ready()):
+                if not self._sleep_interruptible(_SCOPE_POLL_MS / 1000.0):
+                    break
+        finally:
+            self._set_scope_waiting(False)
+        return time.monotonic() - start
+
+    def _set_scope_waiting(self, waiting: bool) -> None:
+        if self._scope_waiting == waiting:
+            return
+        self._scope_waiting = waiting
+        callback = self._on_scope_wait
+        if callback is None:
+            return
+        try:
+            callback(waiting)
+        except Exception:  # pragma: no cover
+            log.debug("守门回调异常", exc_info=True)
 
     # ==================================================================
     # 基础属性与查询
@@ -440,6 +524,14 @@ class MacroPlayer:
                         paused_total += time.monotonic() - p_start
                         continue
 
+                    # 窗口守门：目标窗口不在前台就原地等，等待时长计入暂停偏移。
+                    # 用 continue 重算目标时刻，避免把积压的事件一次性补发。
+                    if self._scope_gate is not None and not self._scope_ready():
+                        paused_total += self._hold_for_scope()
+                        if self._stop_requested:
+                            break
+                        continue
+
                     if self._position >= total:
                         finished_pass = True
                         break
@@ -677,6 +769,9 @@ class MacroPlayer:
             return None
         if self._step_index >= len(self._steps):
             return None
+        if not self._scope_ready():
+            self._notify_error("目标窗口不在前台，这一步没有执行。")
+            return None
         self._run_step(self._steps[self._step_index])
         self._step_index += 1
         return self._step_index
@@ -701,6 +796,10 @@ class MacroPlayer:
         new_index = self._step_index - 1
         self._step_index = new_index
         if new_index > 0:
+            if not self._scope_ready():
+                self._notify_error("目标窗口不在前台，这一步没有执行。")
+                self._step_index += 1
+                return None
             # new_index 表示「已执行步数」，其最后一步下标为 new_index - 1
             self._run_step(self._steps[new_index - 1])
         return new_index
@@ -715,6 +814,9 @@ class MacroPlayer:
     def run_step_at(self, index: int) -> Optional[int]:
         """直接跳到并执行第 ``index`` 步（0 基）。用于界面点击列表跳步。"""
         if not self._steps or index < 0 or index >= len(self._steps):
+            return None
+        if not self._scope_ready():
+            self._notify_error("目标窗口不在前台，这一步没有执行。")
             return None
         self._run_step(self._steps[index])
         self._step_index = index + 1
@@ -842,8 +944,22 @@ class MacroPlayer:
         """上下文管理器：注入期间把执行标志位置位，供录制器忽略这些事件。"""
         return _ExecGuard(self)
 
+    def injection_guard(self):
+        """对外暴露的注入守卫，供其它注入通道共用同一个「自身事件」标志。
+
+        目前只有窗口内按键映射（:mod:`core.key_mapper`）使用：它注入的点击
+        必须被录制器认成"自己人"，否则录制期间按到映射键会把注入的点击
+        录成脚本步骤。不要另起一套标志位——两套标志迟早会对不上。
+        """
+        return self._guard()
+
     def _dispatch_move(self, x: int, y: int) -> None:
         """移动光标。越界坐标会被钳制到虚拟桌面范围内（避免“看起来没动作”）。"""
+        # 窗口限定回放的降级路径：窗口没能摆回录制时的位置，就整体平移坐标
+        ox, oy = self._coord_offset
+        if ox or oy:
+            x += ox
+            y += oy
         safe_x, safe_y, changed = get_backend().screen.clamp(x, y)
         if changed and not self._coord_warned:
             self._coord_warned = True

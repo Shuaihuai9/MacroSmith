@@ -1916,29 +1916,54 @@ class ScriptError(Exception):
     """脚本文件读写或格式错误。"""
 
 
-def serialize(name: str, events: Sequence[dict[str, Any]], duration_ms: int = 0) -> dict[str, Any]:
-    """把事件序列包装成脚本字典（内部字段不会写入文件）。"""
+def _clean_target_window(value: Any) -> Optional[dict[str, Any]]:
+    """把窗口描述整理成可写入 JSON 的字典；无效或为空返回 ``None``。
+
+    只保留能被 :class:`core.window_scope.WindowRef` 认出来的字段，
+    避免手写脚本把任意垃圾塞进顶层。
+    """
+    if value is None:
+        return None
+    from core.window_scope import WindowRef
+
+    ref = value if isinstance(value, WindowRef) else WindowRef.from_dict(value)
+    if ref is None:
+        return None
+    return ref.as_dict()
+
+
+def serialize(name: str, events: Sequence[dict[str, Any]], duration_ms: int = 0,
+              target_window: Any = None) -> dict[str, Any]:
+    """把事件序列包装成脚本字典（内部字段不会写入文件）。
+
+    ``target_window`` 是「窗口限定录制」绑定的目标窗口描述（可省略）。
+    只有真的绑定了窗口才写这个字段——全屏脚本保持原样，一条多余字段都不加。
+    """
     evts = strip_internal_fields(events)
     if duration_ms <= 0 and evts:
         duration_ms = int(evts[-1].get("t") or 0)
-    return {
+    payload: dict[str, Any] = {
         "app": APP_TAG,
         "version": FORMAT_VERSION,
         "name": name or "未命名脚本",
         "created_at": time.strftime("%Y-%m-%d %H:%M:%S"),
         "duration_ms": int(duration_ms),
         "event_count": len(evts),
-        "events": evts,
     }
+    ref = _clean_target_window(target_window)
+    if ref:
+        payload["target_window"] = ref
+    payload["events"] = evts
+    return payload
 
 
 def save_script(path: Path, name: str, events: Sequence[dict[str, Any]],
-                duration_ms: int = 0) -> Path:
+                duration_ms: int = 0, target_window: Any = None) -> Path:
     """把事件序列写入 JSON 文件，返回实际写入路径。"""
     path = Path(path)
     if path.suffix.lower() != ".json":
         path = path.with_suffix(".json")
-    payload = serialize(name, events, duration_ms)
+    payload = serialize(name, events, duration_ms, target_window=target_window)
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
         with path.open("w", encoding="utf-8") as fp:
@@ -1981,6 +2006,16 @@ def load_script(path: Path) -> dict[str, Any]:
                          for e in events if isinstance(e, dict)]
     payload.setdefault("name", path.stem)
     payload.setdefault("duration_ms", int(payload["events"][-1].get("t") or 0) if payload["events"] else 0)
+    # 窗口绑定：老脚本没有这个字段（保持 None，回放按全屏处理）；
+    # 有但写坏了也只当没有，绝不让一条脏字段挡住整个脚本的载入。
+    try:
+        ref = _clean_target_window(payload.get("target_window"))
+    except Exception:  # pragma: no cover - 防御性
+        ref = None
+    if ref:
+        payload["target_window"] = ref
+    else:
+        payload.pop("target_window", None)
     return payload
 
 

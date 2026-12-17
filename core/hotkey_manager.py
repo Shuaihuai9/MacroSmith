@@ -85,6 +85,11 @@ def parse_key(token: str) -> Any:
         return None
     if len(token) == 1:
         return keyboard.KeyCode.from_char(token)
+    if token == "escape":
+        # pynput 的枚举名是 ``Key.esc``，而全项目统一叫 ``escape``
+        # （见 ``KEY_ALIASES`` 的 "esc" -> "escape"）。不补这一条，
+        # Esc 当作映射键时会被判成"无法识别"。
+        return getattr(keyboard.Key, "esc", None)
     named = getattr(keyboard.Key, token, None)
     if named is not None:
         return named
@@ -154,6 +159,14 @@ class HotkeyManager:
         self._running = False
         self._last_error: str = ""
         self._exclusive = bool(exclusive)
+        #: 窗口内按键映射的两个回调（第三阶段）：命中查询与投递。
+        #: 由 :meth:`set_key_map` 注入；钩子构造时传的是**薄包装**，
+        #: 所以运行时改映射不需要重挂钩子。
+        self._map_lookup: Optional[Callable[[int, int], bool]] = None
+        self._map_pressed: Optional[Callable[[int, int], None]] = None
+        #: 挂起标志：编辑遮罩打开期间让路，钩子仍在但不吞任何键、
+        #: 也不触发功能热键（用户要按 F6/F9 录进映射）。
+        self._suspended = False
 
     # ------------------------------------------------------------------
     # 独占模式
@@ -171,6 +184,23 @@ class HotkeyManager:
     def blocked_count(self) -> int:
         """被独占吞掉的按键次数。"""
         return int(self._hook.blocked_count) if self._hook is not None else 0
+
+    @property
+    def map_wired(self) -> bool:
+        """窗口内按键映射的回调是否已接进钩子（第三阶段）。"""
+        return self._map_lookup is not None and self._map_pressed is not None
+
+    @property
+    def suspended(self) -> bool:
+        return self._suspended
+
+    def set_suspended(self, suspended: bool) -> None:
+        """挂起/恢复全部热键（映射编辑遮罩打开期间用）。
+
+        只改钩子的判断，不卸载钩子：卸载再装会丢掉按键状态，装回去还要
+        一两百毫秒，期间用户按键会被前台程序收走，手感很怪。
+        """
+        self._suspended = bool(suspended)
 
     def set_exclusive(self, exclusive: bool) -> bool:
         """切换独占模式；已在运行时自动重挂载。返回最终是否生效。"""
@@ -195,6 +225,42 @@ class HotkeyManager:
                 self._callbacks.pop(action, None)
             else:
                 self._callbacks[action] = callback
+
+    def set_key_map(self, lookup: Optional[Callable[[int, int], bool]] = None,
+                    on_pressed: Optional[Callable[[int, int], None]] = None) -> None:
+        """接入窗口内按键映射（第三阶段）。
+
+        ``lookup(vk, mods)`` 决定这个键要不要吞掉（只查表、做前台判定）；
+        ``on_pressed(vk, mods)`` 在命中时投递动作（只入队，绝不注入）。
+
+        ★ 两者都在**钩子线程**里执行，必须极快。传 ``None`` 表示不启用映射。
+        """
+        with self._lock:
+            self._map_lookup = lookup
+            self._map_pressed = on_pressed
+
+    def _hook_map_key(self, vk: int, mods: int) -> bool:
+        """钩子线程：映射命中查询（带异常隔离与执行期静音）。"""
+        if self._suspended or self._is_executing():
+            return False
+        lookup = self._map_lookup
+        if lookup is None:
+            return False
+        try:
+            return bool(lookup(vk, mods))
+        except Exception:  # pragma: no cover - 不得中断钩子链
+            log.debug("映射查询回调异常", exc_info=True)
+            return False
+
+    def _hook_mapped(self, vk: int, mods: int) -> None:
+        """钩子线程：把命中的映射投递给执行线程。"""
+        callback = self._map_pressed
+        if callback is None:
+            return
+        try:
+            callback(vk, mods)
+        except Exception:  # pragma: no cover - 不得中断钩子链
+            log.debug("映射投递回调异常", exc_info=True)
 
     def set_binding(self, action: str, token: str) -> bool:
         """新增或修改一条热键绑定。返回是否解析成功。"""
@@ -318,7 +384,9 @@ class HotkeyManager:
             log.warning(self._last_error)
             return False
         hook = backend.hotkey_factory(on_hotkey=self._on_hook_hotkey,
-                                      should_block=self._should_block_vk)
+                                      should_block=self._should_block_vk,
+                                      map_key=self._hook_map_key,
+                                      on_mapped=self._hook_mapped)
         if not hook.start():
             self._last_error = getattr(hook, "last_error", "") or "键盘钩子安装失败"
             log.error("热键独占模式启动失败：%s", self._last_error)
@@ -369,6 +437,10 @@ class HotkeyManager:
 
         返回 True 表示命中已注册热键：钩子会吃掉事件，前台程序收不到。
         """
+        if self._suspended:
+            # 编辑遮罩期间挂起热键：用户要按 F6/F9 这类键**录进映射**，
+            # 热键此时必须让路，否则编辑框永远录不到它们。
+            return False
         if self._is_executing():
             # 程序自己注入的按键不应被拦（钩子已按 ``INJECT_TAG`` 认领过，
             # 这里是第二道保险）。★ 别再按 ``LLKHF_INJECTED`` 判断——那个标志

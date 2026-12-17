@@ -33,6 +33,7 @@ WINDOWS_CAPS = Capabilities(
     click_first_for_focus=True,
     multi_monitor=True,
     poll_recording=True,
+    window_scope=True,
     cursor_in_window=True,
     clipboard=True,
     script_coords_portable=False,
@@ -94,6 +95,43 @@ class _Screen:
 
     def cursor_in_window(self, handle: int) -> bool:
         return self._wi.cursor_in_window(handle)
+
+
+class _Windows:
+    """转发到 :mod:`core.win_window`（窗口枚举 / 查询 / 几何还原）。"""
+
+    def __init__(self, ww: Any) -> None:
+        self._ww = ww
+
+    def list_windows(self, exclude_pid: int = 0) -> list:
+        return self._ww.list_top_level_windows(exclude_pid=exclude_pid)
+
+    def info(self, handle: int) -> Optional[dict]:
+        return self._ww.window_info(int(handle))
+
+    def foreground(self) -> int:
+        return self._ww.foreground_window()
+
+    def window_at(self, x: int, y: int) -> int:
+        return self._ww.window_at(int(x), int(y))
+
+    def root(self, handle: int) -> int:
+        return self._ww.root_window(int(handle))
+
+    def pid(self, handle: int) -> int:
+        return self._ww.window_pid(int(handle))
+
+    def client_origin(self, handle: int):
+        return self._ww.client_origin(int(handle))
+
+    def set_rect(self, handle: int, rect, activate: bool = True) -> bool:
+        return self._ww.set_window_rect(int(handle), tuple(rect), activate=activate)
+
+    def activate(self, handle: int) -> bool:
+        return self._ww.activate_window(int(handle))
+
+    def monitors(self) -> list:
+        return self._ww.list_monitors()
 
 
 class _Audio:
@@ -187,11 +225,14 @@ class _Shell:
 
 
 def _make_hotkey(on_hotkey: Callable[[int], None],
-                 should_block: Optional[Callable[[int], bool]] = None) -> Any:
+                 should_block: Optional[Callable[[int], bool]] = None,
+                 map_key: Optional[Callable[[int, int], bool]] = None,
+                 on_mapped: Optional[Callable[[int, int], None]] = None) -> Any:
     """构造 :class:`core.hotkey_hook.KeyboardHook`（延迟导入）。"""
     from core.hotkey_hook import KeyboardHook
 
-    return KeyboardHook(on_hotkey=on_hotkey, should_block=should_block)
+    return KeyboardHook(on_hotkey=on_hotkey, should_block=should_block,
+                        map_key=map_key, on_mapped=on_mapped)
 
 
 def _hotkey_supported() -> bool:
@@ -211,12 +252,14 @@ def create() -> Backend:
     from core import quick_input as qi
     from core import sound as snd
     from core import win_input as wi
+    from core import win_window as ww
     from utils import win_utils as wu
 
     return Backend(
         caps=WINDOWS_CAPS,
         injector=_Injector(wi),
         screen=_Screen(wi, wu),
+        windows=_Windows(ww),
         audio=_Audio(snd),
         secret=_Secret(qi),
         shell=_Shell(wu),

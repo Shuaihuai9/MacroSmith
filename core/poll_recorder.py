@@ -162,6 +162,9 @@ class PollRecorder:
         self.move_min_distance_px = 2
         self._last_move: Optional[tuple[float, int, int]] = None
 
+        #: 窗口限定录制的判定器；``None`` 表示不做窗口过滤（原有行为）
+        self._scope: Any = None
+
         #: 停止录制热键的 VK（默认 F9 = 0x78），可通过 start() 的参数覆盖。
         #: 该键按下沿触发 on_stop_hotkey，且本身不会被录进事件。
         self.stop_vk: int = 0x78
@@ -213,6 +216,36 @@ class PollRecorder:
     # ------------------------------------------------------------------
     # 开始 / 停止
     # ------------------------------------------------------------------
+    def set_scope(self, scope: Any) -> None:
+        """设置窗口归属判定器；传 ``None`` 恢复不做窗口过滤。"""
+        self._scope = scope
+
+    @property
+    def skipped_events(self) -> int:
+        """被窗口范围过滤的轮次数（``0`` 表示没有过滤或没有跳过）。"""
+        scope = self._scope
+        return int(getattr(scope, "skipped", 0) or 0) if scope is not None else 0
+
+    def _scope_accept_key(self) -> bool:
+        """前台是否属于目标窗口（未启用窗口过滤时恒为 True）。"""
+        scope = self._scope
+        if scope is None:
+            return True
+        try:
+            return bool(scope.accept_key())
+        except Exception:  # pragma: no cover - 判定异常按放行
+            return True
+
+    def _scope_local(self, x: int, y: int) -> tuple[int, int]:
+        """屏幕坐标 → 目标窗口内的相对坐标（未启用过滤时原样返回）。"""
+        scope = self._scope
+        if scope is None:
+            return (x, y)
+        try:
+            return scope.to_local(x, y)
+        except Exception:  # pragma: no cover
+            return (x, y)
+
     def start(self, t0: float, stop_vk: int = 0x78,
               pause_vk: int = 0x7A, start_vk: int = 0x7B,
               min_interval_ms: int = 50,
@@ -321,6 +354,10 @@ class PollRecorder:
         """单轮采集：先判前台进程，再按需扫描输入。"""
         stem = self._foreground_stem()
         active = _is_blacklisted_process(stem)
+        if active and self._scope is not None:
+            # 窗口限定：目标窗口不在前台时，这一轮不产出任何事件。
+            # 与"腾讯系黑名单"取交集，两个条件都满足才采集。
+            active = self._scope_accept_key()
 
         pt = wintypes.POINT()
         has_cursor = bool(active and user32.GetCursorPos(ctypes.byref(pt)))
@@ -332,6 +369,9 @@ class PollRecorder:
                      for vk in _KEY_SCAN_RANGE} if active else {})
 
         skip = self._skip()
+        if active and not skip:
+            # 窗口限定：坐标换成"相对目标窗口客户区"，脚本不记屏幕位置
+            x, y = self._scope_local(x, y)
         pressed: list[dict[str, Any]] = []
         released: list[dict[str, Any]] = []
 

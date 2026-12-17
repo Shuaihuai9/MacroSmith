@@ -104,9 +104,26 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "speed": 1.0,                # 回放速度倍率（1.0 为原速）
         "move_min_interval_ms": 50,  # 鼠标移动抖动过滤：最小时间间隔
         "move_min_distance_px": 2,   # 鼠标移动抖动过滤：最小位移
-        # 第九阶段起：record_mouse_move / record_clicks_only 已删除，
-        # 录制始终记录鼠标移动 + 点击；旧配置文件里的这两个键会被忽略。
+        # 窗口限定回放（脚本里带 target_window 时才生效）：
+        # scope_guard = 目标不在前台就暂停注入；scope_activate = 先尝试切回前台
+        "scope_guard": True,
+        "scope_activate": False,
+        # 严格模式：只认目标窗口本身，同进程的右键菜单/下拉列表/对话框
+        # 也不再算"在目标里"。默认关（关掉才录得到菜单操作）。
+        "scope_strict": False,
+        # 回放结束后把目标窗口放回原来的位置和大小（还原几何之后才需要）
+        "scope_restore": True,
     },
+    #: 录制范围：fullscreen = 全屏录制（原有行为），window = 只录指定窗口
+    #: ``last_target`` 只是界面记忆（上次选过的窗口描述），不参与回放解析。
+    "record": {
+        "scope_mode": "fullscreen",
+        "last_target": None,
+    },
+    #: 窗口内按键映射（第三阶段）：映射表本身按窗口存在 maps/ 目录下
+    #: （``core.key_map``），这里只有一个总开关。默认**关闭**：开启后目标窗口
+    #: 在前台时映射键会被独占吞掉，用户应当自己勾选一次（与快捷输入同一原则）。
+    "key_map": {"enabled": False},
     #: 状态提示音：开始/暂停/继续/结束 录制与回放各响一声（见 core/sound.py）
     #: ``step_enabled`` 是模式二「上一步 / 下一步」的独立开关（连按时可能嫌吵）
     "sound": {"enabled": True, "step_enabled": True},
@@ -504,6 +521,55 @@ class Config:
         if count is not None:
             self.set("loop.count", normalize_loop_count(count))
 
+    # ------------------------------------------------------------------
+    # 窗口限定录制 / 回放
+    # ------------------------------------------------------------------
+    @property
+    def record_scope_mode(self) -> str:
+        """录制范围：``fullscreen``（默认）或 ``window``。"""
+        mode = str(self.get("record.scope_mode", "fullscreen") or "")
+        return mode if mode in ("fullscreen", "window") else "fullscreen"
+
+    def set_record_scope_mode(self, mode: str) -> None:
+        self.set("record.scope_mode",
+                 mode if mode in ("fullscreen", "window") else "fullscreen")
+
+    @property
+    def record_target(self) -> Optional["WindowRef"]:
+        """上次选择的目标窗口描述（界面记忆，不参与回放解析）。"""
+        from core.window_scope import WindowRef
+
+        return WindowRef.from_dict(self.get("record.last_target"))
+
+    def set_record_target(self, ref: Optional["WindowRef"]) -> None:
+        """记住用户选过的窗口；传 ``None`` 表示清空。"""
+        self.set("record.last_target", ref.as_dict() if ref is not None else None)
+
+    @property
+    def scope_guard(self) -> bool:
+        """回放时目标不在前台是否暂停注入（默认开）。"""
+        return bool(self.get("player.scope_guard", True))
+
+    @property
+    def scope_activate(self) -> bool:
+        """回放时是否尝试把目标窗口切回前台（默认关）。"""
+        return bool(self.get("player.scope_activate", False))
+
+    @property
+    def scope_restore(self) -> bool:
+        """回放结束后是否把窗口放回原来的位置和大小（默认开）。"""
+        return bool(self.get("player.scope_restore", True))
+
+    @property
+    def scope_strict(self) -> bool:
+        """窗口判定严格模式：只认目标窗口本身（默认关）。
+
+        关着的时候，目标程序自己的右键菜单/下拉列表/对话框（它们在系统里是
+        独立顶层窗口，但同进程）也算"在目标里"——不这样就录不到菜单操作。
+        开着则只认那一个窗口句柄，适合同进程会到处弹窗的程序。
+        """
+        return bool(self.get("player.scope_strict", False))
+
     def scripts_path(self) -> Path:
         """脚本目录（绝对路径，自动创建）。"""
         from utils.win_utils import ensure_dir, scripts_dir as resolve_scripts
@@ -585,6 +651,33 @@ class Config:
                 player[key] = type(default)(player.get(key, default))
             except (TypeError, ValueError):
                 player[key] = default
+        # 窗口限定回放的四个开关：缺省值见 DEFAULT_CONFIG，写错时回落默认。
+        # 手改 config.json 会把布尔写成 "true" / 1 / "开" 之类，这里统一认。
+        for key, default in (("scope_guard", True), ("scope_activate", False),
+                             ("scope_restore", True), ("scope_strict", False)):
+            value = player.get(key)
+            if isinstance(value, bool):
+                pass
+            elif isinstance(value, int):
+                value = bool(value)
+            elif isinstance(value, str) and value.strip().lower() in (
+                    "true", "1", "yes", "on"):
+                value = True
+            elif isinstance(value, str) and value.strip().lower() in (
+                    "false", "0", "no", "off"):
+                value = False
+            else:
+                value = default
+            player[key] = bool(value)
+
+        record = self.data.setdefault("record", {})
+        if record.get("scope_mode") not in ("fullscreen", "window"):
+            record["scope_mode"] = "fullscreen"
+        target = record.get("last_target")
+        record["last_target"] = target if isinstance(target, dict) and target else None
+
+        key_map = self.data.setdefault("key_map", {})
+        key_map["enabled"] = bool(key_map.get("enabled", False))
 
         quick = self.data.setdefault("quick_input", {})
         for key, default in (("enabled", False), ("paste_enabled", True),
