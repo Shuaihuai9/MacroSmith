@@ -42,7 +42,7 @@ class _TimeInputDialog(QDialog):
         super().__init__(parent)
         self.setWindowTitle(title)
         self.setModal(True)
-        self.setMinimumWidth(430)
+        self.setMinimumWidth(480)        # §7.1 中档 480
         # 与步骤编辑弹窗同一套 QSS，避免原生灰色按钮
         styles.apply_to_dialog(self)
 
@@ -352,6 +352,7 @@ class DurationDialog(_TimeInputDialog):
                           ("1 分钟", 60_000), ("2 分钟", 120_000),
                           ("5 分钟", 300_000)),
                          parent)
+        self.setMinimumWidth(640)        # §7.1 大档 640
 
         # ---------- 平均步间间隔（秒）----------
         self.spin_avg_gap = NumberField(0, 99999.999, 0.0, decimals=3, step=0.1)

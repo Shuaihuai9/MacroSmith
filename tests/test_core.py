@@ -2888,6 +2888,25 @@ class TestConfig:
         assert cfg.get("window.width") == DEFAULT_WINDOW_WIDTH
         assert cfg.get("window.height") == DEFAULT_WINDOW_HEIGHT
         assert cfg.get("player.speed") == 1.0
+        # 设计语言第 1 期：主题默认跟随系统
+        assert cfg.ui_theme == "system"
+
+    def test_ui_theme_roundtrip_and_sanitize(self, tmp_path: Path):
+        """主题三值（system/light/dark）：写盘回读、非法值回落 system。"""
+        path = tmp_path / "config.json"
+        cfg = Config(path)
+        cfg.set_ui_theme("dark")
+        cfg.save()
+        reloaded = Config(path)
+        assert reloaded.ui_theme == "dark"
+        reloaded.set_ui_theme("light")
+        assert reloaded.ui_theme == "light"
+        # 手工编辑写进非法值：sanitize 后回落 system
+        reloaded.set("ui.theme", "霓虹紫")
+        assert reloaded.get("ui.theme") == "霓虹紫"  # set 不清洗，load 才清洗
+        reloaded.save()
+        again = Config(path)
+        assert again.ui_theme == "system"
 
     def test_merge_defaults_on(self, tmp_path: Path):
         cfg = Config(tmp_path / "config.json")
@@ -4623,3 +4642,78 @@ class TestQuickInputSendKey:
     def test_probe_key_is_not_f24(self):
         """探针键不能再是 F24：它是自动化工具的招牌，会被驱动针对性过滤。"""
         assert win_input._PROBE_VK != 0x87
+
+
+# ===========================================================================
+# 剪辑台「档①/档②」核心编辑函数（2026-12-18）
+# ===========================================================================
+class TestTimelineEditingCore:
+    """等间隔 / 压缩间隔 / 复制粘贴 / 按时间指针拆分。"""
+
+    @staticmethod
+    def _events():
+        import core.event_parser as ep
+        return [
+            ep.make_move_event(0, 10, 10),
+            ep.make_move_event(100, 20, 20),
+            ep.make_click_event(300, "press", "left", 50, 50),
+            ep.make_click_event(340, "release", "left", 50, 50),
+            ep.make_key_event(500, "press", "vk:65", 65),
+            ep.make_key_event(540, "release", "vk:65", 65),
+            ep.make_click_event(800, "press", "left", 60, 60),
+            ep.make_click_event(815, "release", "left", 60, 60),
+            ep.make_click_event(840, "press", "left", 60, 60),
+            ep.make_click_event(855, "release", "left", 60, 60),
+        ]
+
+    def test_even_step_gaps_keeps_durations(self):
+        import core.event_parser as ep
+        events = self._events()
+        steps = ep.build_steps(events)
+        durs = [s.hold_ms for s in steps]
+        out = ep.even_step_gaps(events)
+        new_steps = ep.build_steps(out)
+        assert [s.hold_ms for s in new_steps] == durs
+        gaps = ep.step_gaps(new_steps)[1:]
+        assert len(set(gaps)) == 1, gaps          # 步间空白完全一致
+
+    def test_compact_step_gaps_zeroes_all(self):
+        import core.event_parser as ep
+        out = ep.compact_step_gaps(self._events())
+        steps = ep.build_steps(out)
+        assert all(g == 0 for g in ep.step_gaps(steps))
+
+    def test_extract_and_insert_copied_events(self):
+        import core.event_parser as ep
+        events = self._events()
+        steps = ep.build_steps(events)
+        copied = ep.extract_step_events(steps, [1])
+        assert copied and min(e["t"] for e in copied) == 0
+        out = ep.insert_copied_events(steps, copied, after_index=1, gap_ms=50)
+        new_steps = ep.build_steps(out)
+        assert len(new_steps) == len(steps) + 1
+        # 原步骤 2 及其后被整体后移，原有间隔保持
+        assert new_steps[2].kind == "click"
+        assert new_steps[3].t_start >= new_steps[2].t_end
+
+    def test_split_step_at_middle_of_multi_click(self):
+        import core.event_parser as ep
+        events = self._events()
+        steps = ep.build_steps(events)
+        multi_row = next(i for i, s in enumerate(steps) if s.kind == "multi")
+        multi = steps[multi_row]
+        mid = (multi.t_start + multi.t_end) // 2
+        out = ep.split_step_at(steps, multi_row, mid)
+        new_steps = ep.build_steps(out)
+        assert len(new_steps) == len(steps) + 1
+        kinds = [s.kind for s in new_steps]
+        assert kinds.count("multi") == 0           # 多击被拆成独立单击步骤
+        assert kinds.count("click") >= 2
+
+    def test_split_rejects_single_click(self):
+        import pytest
+        import core.event_parser as ep
+        steps = ep.build_steps(self._events())
+        row = next(i for i, s in enumerate(steps) if s.kind == "click")
+        with pytest.raises(ep.StepEditError):
+            ep.split_step_at(steps, row, steps[row].t_start + 1)

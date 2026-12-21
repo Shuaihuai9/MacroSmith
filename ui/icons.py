@@ -40,6 +40,25 @@ ICON_CLOCK = "clock"
 ICON_TIMELINE = "timeline"
 ICON_EDIT = "edit"
 
+# 设计语言新增：顶栏 / 舞台 / 剪辑台（DESIGN_LANGUAGE §3）
+ICON_SUN = "sun"
+ICON_MOON = "moon"
+ICON_MORE = "more"
+ICON_PAUSE = "pause"
+ICON_STOP = "stop"
+ICON_MOUSE = "mouse"
+ICON_WHEEL = "wheel"
+ICON_COMBO = "combo"
+ICON_CHECK = "check"
+ICON_THEME = "theme"
+# —— 剪辑台工具行图标（2026-12-18）——
+ICON_ZOOM_IN = "zoom_in"
+ICON_ZOOM_OUT = "zoom_out"
+ICON_FIT = "fit"
+ICON_UNDO = "undo"
+ICON_REDO = "redo"
+ICON_ALIGN = "align"
+
 
 def paint_icon(painter: QPainter, name: str, rect: QRectF,
                color: str | QColor, pulse: float = 0.0) -> None:
@@ -184,25 +203,20 @@ def _paint_library(painter: QPainter, box: QRectF, pen: QPen, color: QColor) -> 
 
 
 def _paint_settings(painter: QPainter, box: QRectF, pen: QPen, color: QColor) -> None:
-    """设置：六齿齿轮轮廓 + 中心点。"""
+    """设置：三条横向滑杆（Lucide sliders 风格，§3）。
+
+    2026-12-18：原先的六齿齿轮在小尺寸下像太阳，和顶栏主题切换的日/月
+    图标混淆；改成滑杆图形后与主题胶囊一眼可辨。
+    """
     painter.setPen(pen)
-    center = box.center()
-    r_ring = box.width() * 0.23
-    r_tooth = box.width() * 0.40
-    r_inner = box.width() * 0.31
-    for i in range(6):
-        angle = math.radians(i * 60 - 90)
-        x1 = center.x() + math.cos(angle) * r_inner
-        y1 = center.y() + math.sin(angle) * r_inner
-        x2 = center.x() + math.cos(angle) * r_tooth
-        y2 = center.y() + math.sin(angle) * r_tooth
-        painter.drawLine(QPointF(x1, y1), QPointF(x2, y2))
-    painter.drawEllipse(center, r_ring, r_ring)
-    painter.save()
-    painter.setBrush(pen.color())
-    painter.setPen(Qt.NoPen)
-    painter.drawEllipse(center, box.width() * 0.07, box.width() * 0.07)
-    painter.restore()
+    rows = ((0.24, 0.34), (0.50, 0.68), (0.76, 0.44))   # (y 比例, 滑钮 x 比例)
+    for fy, fx in rows:
+        painter.drawLine(_r(box, 0.12, fy), _r(box, 0.88, fy))
+        painter.save()
+        painter.setBrush(pen.color())
+        painter.setPen(Qt.NoPen)
+        painter.drawEllipse(_r(box, fx, fy), box.width() * 0.10, box.width() * 0.10)
+        painter.restore()
 
 
 def _paint_about(painter: QPainter, box: QRectF, pen: QPen, color: QColor) -> None:
@@ -393,6 +407,166 @@ def _paint_timeline(painter: QPainter, box: QRectF, pen: QPen, color: QColor) ->
     painter.restore()
 
 
+def _paint_sun(painter: QPainter, box: QRectF, pen: QPen, color: QColor) -> None:
+    """太阳：实心圆 + 8 条射线（切浅色主题用）。"""
+    painter.setPen(pen)
+    r = box.width() * 0.17
+    painter.drawEllipse(box.center(), r, r)
+    for i in range(8):
+        angle = math.radians(i * 45)
+        c = math.cos(angle)
+        s = math.sin(angle)
+        painter.drawLine(
+            QPointF(box.center().x() + c * box.width() * 0.28,
+                    box.center().y() + s * box.width() * 0.28),
+            QPointF(box.center().x() + c * box.width() * 0.41,
+                    box.center().y() + s * box.width() * 0.41),
+        )
+
+
+def _paint_moon(painter: QPainter, box: QRectF, pen: QPen, color: QColor) -> None:
+    """月亮：缺口圆（切深色主题用）。"""
+    painter.setPen(pen)
+    path = QPainterPath()
+    path.moveTo(_r(box, 0.62, 0.18))
+    path.cubicTo(_r(box, 0.24, 0.20), _r(box, 0.14, 0.66), _r(box, 0.52, 0.84))
+    path.cubicTo(_r(box, 0.70, 0.92), _r(box, 0.84, 0.84), _r(box, 0.86, 0.72))
+    path.cubicTo(_r(box, 0.60, 0.80), _r(box, 0.42, 0.44), _r(box, 0.62, 0.18))
+    path.closeSubpath()
+    painter.drawPath(path)
+
+
+def _paint_more(painter: QPainter, box: QRectF, pen: QPen, color: QColor) -> None:
+    """更多：横排三个圆点。"""
+    painter.save()
+    painter.setPen(Qt.NoPen)
+    painter.setBrush(pen.color())
+    r = max(1.2, box.width() * 0.075)
+    for fx in (0.26, 0.50, 0.74):
+        painter.drawEllipse(_r(box, fx, 0.50), r, r)
+    painter.restore()
+
+
+def _paint_pause(painter: QPainter, box: QRectF, pen: QPen, color: QColor) -> None:
+    """暂停：两条竖杠。"""
+    painter.save()
+    painter.setPen(Qt.NoPen)
+    painter.setBrush(pen.color())
+    for fx in (0.34, 0.66):
+        painter.drawRoundedRect(
+            QRectF(_r(box, fx - 0.09, 0.22), _r(box, fx + 0.09, 0.78)), 1.2, 1.2)
+    painter.restore()
+
+
+def _paint_stop(painter: QPainter, box: QRectF, pen: QPen, color: QColor) -> None:
+    """停止：实心圆角方块。"""
+    painter.save()
+    painter.setPen(Qt.NoPen)
+    painter.setBrush(pen.color())
+    painter.drawRoundedRect(
+        QRectF(_r(box, 0.24, 0.24), _r(box, 0.76, 0.76)), 1.8, 1.8)
+    painter.restore()
+
+
+def _paint_mouse(painter: QPainter, box: QRectF, pen: QPen, color: QColor) -> None:
+    """鼠标：圆角胶囊 + 中缝。"""
+    painter.setPen(pen)
+    painter.drawRoundedRect(
+        QRectF(_r(box, 0.28, 0.08), _r(box, 0.72, 0.92)), box.width() * 0.22, box.width() * 0.22)
+    painter.drawLine(_r(box, 0.50, 0.26), _r(box, 0.50, 0.44))
+
+
+def _paint_wheel(painter: QPainter, box: QRectF, pen: QPen, color: QColor) -> None:
+    """滚轮：窄圆角竖条 + 短横。"""
+    painter.setPen(pen)
+    painter.drawRoundedRect(
+        QRectF(_r(box, 0.34, 0.10), _r(box, 0.66, 0.90)), box.width() * 0.16, box.width() * 0.16)
+    painter.drawLine(_r(box, 0.50, 0.32), _r(box, 0.50, 0.50))
+
+
+def _paint_combo(painter: QPainter, box: QRectF, pen: QPen, color: QColor) -> None:
+    """组合键：两个并排的键帽。"""
+    painter.setPen(pen)
+    painter.drawRoundedRect(
+        QRectF(_r(box, 0.08, 0.24), _r(box, 0.46, 0.76)), 1.5, 1.5)
+    painter.drawRoundedRect(
+        QRectF(_r(box, 0.54, 0.24), _r(box, 0.92, 0.76)), 1.5, 1.5)
+
+
+def _paint_check(painter: QPainter, box: QRectF, pen: QPen, color: QColor) -> None:
+    """勾：对号。"""
+    painter.setPen(pen)
+    painter.drawLine(_r(box, 0.20, 0.52), _r(box, 0.42, 0.74))
+    painter.drawLine(_r(box, 0.42, 0.74), _r(box, 0.82, 0.28))
+
+
+def _paint_theme(painter: QPainter, box: QRectF, pen: QPen, color: QColor) -> None:
+    """主题：半明半暗的圆（兼容别名）。"""
+    _paint_sun(painter, box, pen, color)
+
+
+def _paint_magnifier(painter: QPainter, box: QRectF, pen: QPen,
+                     color: QColor, plus: bool) -> None:
+    """放大 / 缩小：放大镜 + 镜内加/减号。"""
+    painter.setPen(pen)
+    painter.setBrush(Qt.NoBrush)
+    r = box.width() * 0.23
+    painter.drawEllipse(_r(box, 0.44, 0.44), r, r)
+    painter.drawLine(_r(box, 0.62, 0.62), _r(box, 0.82, 0.82))
+    painter.drawLine(_r(box, 0.34, 0.44), _r(box, 0.54, 0.44))
+    if plus:
+        painter.drawLine(_r(box, 0.44, 0.34), _r(box, 0.44, 0.54))
+
+
+def _paint_zoom_in(painter: QPainter, box: QRectF, pen: QPen, color: QColor) -> None:
+    _paint_magnifier(painter, box, pen, color, True)
+
+
+def _paint_zoom_out(painter: QPainter, box: QRectF, pen: QPen, color: QColor) -> None:
+    _paint_magnifier(painter, box, pen, color, False)
+
+
+def _paint_fit(painter: QPainter, box: QRectF, pen: QPen, color: QColor) -> None:
+    """适应窗口：四角取景框。"""
+    painter.setPen(pen)
+    for fx, fy in ((0.18, 0.18), (0.82, 0.18), (0.18, 0.82), (0.82, 0.82)):
+        dx = 0.16 if fx < 0.5 else -0.16
+        dy = 0.16 if fy < 0.5 else -0.16
+        painter.drawLine(_r(box, fx, fy), _r(box, fx + dx, fy))
+        painter.drawLine(_r(box, fx, fy), _r(box, fx, fy + dy))
+
+
+def _paint_undo(painter: QPainter, box: QRectF, pen: QPen, color: QColor) -> None:
+    """撤销：向左弯回的箭头。"""
+    painter.setPen(pen)
+    painter.setBrush(Qt.NoBrush)
+    path = QPainterPath()
+    path.moveTo(_r(box, 0.30, 0.42))
+    path.cubicTo(_r(box, 0.42, 0.22), _r(box, 0.78, 0.26), _r(box, 0.78, 0.56))
+    path.cubicTo(_r(box, 0.78, 0.68), _r(box, 0.68, 0.78), _r(box, 0.52, 0.80))
+    painter.drawPath(path)
+    painter.drawLine(_r(box, 0.30, 0.42), _r(box, 0.22, 0.28))
+    painter.drawLine(_r(box, 0.30, 0.42), _r(box, 0.46, 0.40))
+
+
+def _paint_redo(painter: QPainter, box: QRectF, pen: QPen, color: QColor) -> None:
+    """重做：撤销的水平镜像。"""
+    painter.save()
+    painter.translate(box.center())
+    painter.scale(-1.0, 1.0)
+    painter.translate(-box.center())
+    _paint_undo(painter, box, pen, color)
+    painter.restore()
+
+
+def _paint_align(painter: QPainter, box: QRectF, pen: QPen, color: QColor) -> None:
+    """对齐：左对齐参考线 + 三条长短不一的横条。"""
+    painter.setPen(pen)
+    painter.drawLine(_r(box, 0.22, 0.16), _r(box, 0.22, 0.84))
+    for fy, fx2 in ((0.30, 0.78), (0.50, 0.62), (0.70, 0.82)):
+        painter.drawLine(_r(box, 0.22, fy), _r(box, fx2, fy))
+
+
 _DRAWERS = {
     ICON_RECORD: _paint_record,
     ICON_CURSOR: _paint_cursor,
@@ -417,4 +591,20 @@ _DRAWERS = {
     ICON_CLOCK: _paint_clock,
     ICON_TIMELINE: _paint_timeline,
     ICON_EDIT: _paint_edit,
+    ICON_SUN: _paint_sun,
+    ICON_MOON: _paint_moon,
+    ICON_MORE: _paint_more,
+    ICON_PAUSE: _paint_pause,
+    ICON_STOP: _paint_stop,
+    ICON_MOUSE: _paint_mouse,
+    ICON_WHEEL: _paint_wheel,
+    ICON_COMBO: _paint_combo,
+    ICON_CHECK: _paint_check,
+    ICON_THEME: _paint_theme,
+    ICON_ZOOM_IN: _paint_zoom_in,
+    ICON_ZOOM_OUT: _paint_zoom_out,
+    ICON_FIT: _paint_fit,
+    ICON_UNDO: _paint_undo,
+    ICON_REDO: _paint_redo,
+    ICON_ALIGN: _paint_align,
 }

@@ -148,6 +148,9 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "pwd_2": "",
         "pwd_3": "",
     },
+    #: 界面（设计语言第 1 期）：主题 ``system``（跟随系统，默认）/ ``light`` / ``dark``。
+    #: 仅在启动与切换瞬间解析/换肤一次（DESIGN_LANGUAGE §10 / §11 R5）。
+    "ui": {"theme": "system"},
     "scripts_dir": "data/scripts",
     "last_script": None,
 }
@@ -395,6 +398,19 @@ class Config:
             self.set("merge.combo", bool(combo))
         if multi_click is not None:
             self.set("merge.multi_click", bool(multi_click))
+
+    # ------------------------------------------------------------------
+    # 界面主题（DESIGN_LANGUAGE §10）
+    # ------------------------------------------------------------------
+    @property
+    def ui_theme(self) -> str:
+        """界面主题：``system``（默认）/ ``light`` / ``dark``。"""
+        value = str(self.get("ui.theme", "system") or "system").strip().lower()
+        return value if value in ("system", "light", "dark") else "system"
+
+    def set_ui_theme(self, mode: str) -> None:
+        self.set("ui.theme",
+                 mode if mode in ("system", "light", "dark") else "system")
 
     # ------------------------------------------------------------------
     # 快捷输入（文本模拟打字）
@@ -678,6 +694,10 @@ class Config:
 
         key_map = self.data.setdefault("key_map", {})
         key_map["enabled"] = bool(key_map.get("enabled", False))
+
+        ui = self.data.setdefault("ui", {})
+        if ui.get("theme") not in ("system", "light", "dark"):
+            ui["theme"] = "system"
 
         quick = self.data.setdefault("quick_input", {})
         for key, default in (("enabled", False), ("paste_enabled", True),

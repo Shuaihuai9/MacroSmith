@@ -25,7 +25,7 @@ class NameInputDialog(QDialog):
         super().__init__(parent)
         self.setWindowTitle(title)
         self.setModal(True)
-        self.setMinimumWidth(430)
+        self.setMinimumWidth(360)        # §7.1 小档 360
         styles.apply_to_dialog(self)
 
         outer = QVBoxLayout(self)

@@ -22,7 +22,7 @@ from enum import Enum
 from pathlib import Path
 from typing import Any, Optional
 
-from PySide6.QtCore import QSize, Qt, QTimer, Signal
+from PySide6.QtCore import QPoint, QSize, Qt, QTimer, Signal
 from PySide6.QtWidgets import (QButtonGroup, QCheckBox, QComboBox, QFileDialog,
                                QFrame, QHBoxLayout, QLabel, QLineEdit,
                                QMessageBox, QPushButton, QRadioButton,
@@ -51,10 +51,12 @@ from ui.quick_page import QuickInputPage
 from ui.key_map_page import KeyMapPage
 from ui.map_editor import edit_key_map
 from ui.settings import SettingsPage
-from ui.sidebar import Sidebar
+from ui.shell import MorePanel, TabBar, TopBar
+from ui.stage import StageWidget
+from ui.step_preview import StepPreviewWidget
+from ui.step_studio import StepStudioDialog
 from ui.name_dialog import ask_name, script_stems
 from ui.window_picker import pick_window
-from ui.step_dialog import InsertStepDialog
 from ui.step_editor import edit_step_dialog
 from ui.time_dialog import ask_total_duration
 from utils.win_utils import WINDOW_TITLE, ensure_dir, is_admin
@@ -179,7 +181,8 @@ class MainWindow(WindowShell):
         self._keymap_timer = QTimer(self)
         self._keymap_timer.setInterval(250)
         self._keymap_timer.timeout.connect(self._on_keymap_tick)
-        # 样式表同时挂到窗口上，保证子控件无论从哪一层都能取到样式
+        # 样式表同时挂到窗口上，保证子控件无论从哪一层都能取到样式；
+        # 主题已由 main.py 按配置解析并 set_theme（设计语言第 1 期）
         self.setStyleSheet(styles.build_stylesheet())
         # 无边框窗口需要显式设置窗口图标（任务栏与 Alt+Tab 都用它）
         # 另存一份原图标：_apply_state_icon() 要在它上面叠「录制中/回放中」徽标
@@ -278,25 +281,31 @@ class MainWindow(WindowShell):
     # 界面搭建
     # ==================================================================
     def _build_ui(self) -> None:
-        """装配侧边栏 + 页面堆栈。"""
+        """装配 App Shell：顶栏 52px → Tab 行 40px → 页面栈 → 状态行 36px。
+
+        设计语言 §2 冻结骨架（不再有左侧栏）：
+        顶栏 = 宏匠 wordmark + 脚本 chip + 主题 / 「···」/ 设置 三枚图标钮；
+        Tab 行 = 脚本 / 步骤 / 按键映射 / 快捷输入（设置与关于从顶栏进入）。
+        """
         self.setWindowTitle(WINDOW_TITLE)
 
-        content = QWidget(self.content_host)
-        layout = QHBoxLayout(content)
-        layout.setContentsMargins(0, 0, 0, 0)
-        layout.setSpacing(0)
         self.content_host_layout = QVBoxLayout(self.content_host)
         self.content_host_layout.setContentsMargins(0, 0, 0, 0)
         self.content_host_layout.setSpacing(0)
-        self.content_host_layout.addWidget(content, 1)
 
-        self.sidebar = Sidebar(content)
-        layout.addWidget(self.sidebar)
+        # ---------------- 顶栏 52px ----------------
+        self.top_bar = TopBar(self.content_host)
+        self.content_host_layout.addWidget(self.top_bar)
 
-        self.pages = QStackedWidget(content)
+        # ---------------- Tab 行 40px ----------------
+        self.tab_bar = TabBar(self.content_host)
+        self.content_host_layout.addWidget(self.tab_bar)
+
+        # ---------------- 页面栈 ----------------
+        self.pages = QStackedWidget(self.content_host)
         self.pages.setObjectName("ContentArea")
         self.pages.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
-        layout.addWidget(self.pages, 1)
+        self.content_host_layout.addWidget(self.pages, 1)
 
         self.page_record = self._build_record_page()
         self.page_library = ScriptManagerPage(self.pages)
@@ -304,28 +313,45 @@ class MainWindow(WindowShell):
         self.page_quick = QuickInputPage(self.pages)
         self.page_settings = SettingsPage(self.pages)
         self.page_about = self._build_about_page()
-        # 顺序必须与 PAGE_* 常量、侧边栏按钮顺序**三处一致**：
-        # 索引写错不会报错，只会静默地把用户带到错误的页面。
+        # 顺序必须与 PAGE_* 常量一致：索引写错不会报错，只会静默地把用户
+        # 带到错误的页面。设置 / 关于不在 Tab 行里，从顶栏图标与「···」进入。
         for page in (self.page_library, self.page_record, self.page_keymap,
                      self.page_quick, self.page_settings, self.page_about):
             self.pages.addWidget(page)
         self.pages.setCurrentIndex(PAGE_SCRIPTS)
-
-        # 模式下拉框建在「回放与脚本」页的回放控制卡里（第七阶段起），
+        self.tab_bar.set_active("library")     # 默认页「脚本」Tab 高亮
         # 这里把主窗口的属性名指向同一个实例——全程序 20+ 处引用
         # （_on_mode_changed / _set_state / _apply_options_from_config 等）
         # 都不需要改。
         self.mode_combo = self.page_library.mode_combo
 
-        # 窗口级全局状态栏：挂在 content_host 底部、页面堆栈之下，
-        # 「回放与脚本」「录制与步骤编辑」（以及设置/关于）共享同一份。
-        # 全窗口只能创建这一次：它内部会赋值 self.mode_label /
-        # self.step_label 等属性，若再建一次，两份实例互相覆盖，
-        # 只有一份在更新（参见 PROJECT_BIBLE 6.2 的警示）。
+        # 步骤精细编辑：二级窗口（非模态）；主界面步骤区只保留只读预览
+        self.event_list = EventListWidget()
+        self.step_studio = StepStudioDialog(self.event_list, self)
+        # 二级窗口左侧「插入新步骤」树形栏 → 在当前选中位置插入该类型
+        self.step_studio.insert_kind_requested.connect(self.insert_step_of_kind)
+
+        # 顶栏脚本 chip：复用既有 script_name_edit 下拉框对象（接线不改）
+        self.top_bar.add_script_widgets(self.script_name_edit, self.btn_new_script)
+
+        # 「···」更多面板（Qt.Popup）：续录 / 重置指针 / 另存为 / 打开文件夹 /
+        # 重设总时长 / 清空 / 关于。按钮是真正的 QPushButton，既有信号接线全部沿用。
+        self.more_panel = MorePanel(self)
+        # 「续录脚本」在步骤编辑按钮栏里（ui/event_list.py），其余在「···」面板
+        self.btn_append_record = self.event_list.btn_append_record
+        self.btn_reset_step = self.more_panel.btn_reset_step
+        self.btn_save_as = self.more_panel.btn_save_as
+        self.btn_load = self.more_panel.btn_load
+        self.btn_clear = self.more_panel.btn_clear
+        self.btn_duration = self.more_panel.btn_duration
+        self.btn_about = self.more_panel.btn_about
+
+        # 窗口级状态行（36px，窗口级唯一）：挂在 content_host 底部、页面堆栈之下，
+        # 所有页面共享同一份（见 PROJECT_BIBLE 6.2 的警示：只能创建一次）。
         status_wrap = QWidget(self.content_host)
         status_wrap_layout = QVBoxLayout(status_wrap)
-        status_wrap_layout.setContentsMargins(styles.CONTENT_MARGIN, 0,
-                                              styles.CONTENT_MARGIN, 10)
+        status_wrap_layout.setContentsMargins(styles.CONTENT_MARGIN, 4,
+                                              styles.CONTENT_MARGIN, 8)
         status_wrap_layout.setSpacing(0)
         self.status_bar = self._build_status_bar(status_wrap)
         status_wrap_layout.addWidget(self.status_bar)
@@ -333,154 +359,78 @@ class MainWindow(WindowShell):
 
     # ------------------------------------------------------------------
     def _build_record_page(self) -> QWidget:
-        """录制/回放主页面：顶部脚本与操作按钮 + 中部步骤编辑器 + 底部状态栏。"""
+        """「步骤」Tab：聚光舞台 + 录制范围行 + 步骤预览（顶部脚本 chip 对象在此创建）。
+
+        舞台（五态换脸）与步骤列表（§8）是 DESIGN_LANGUAGE §2 / §8 / §9 的
+        核心；原录制页的 10 个动作按钮已按规范收纳：开始/暂停/停止进舞台，
+        续录/另存为/打开脚本文件/重置指针/重设总时长/清空进顶栏「···」菜单。
+        """
         page = QWidget(self.pages)
         layout = QVBoxLayout(page)
-        layout.setContentsMargins(styles.CONTENT_MARGIN, 12, styles.CONTENT_MARGIN,
-                                 styles.CONTENT_MARGIN)
-        layout.setSpacing(styles.CARD_SPACING)
+        layout.setContentsMargins(styles.CONTENT_MARGIN, 10, styles.CONTENT_MARGIN, 8)
+        layout.setSpacing(8)
 
-        # ---------------- 顶部：脚本信息 + 操作按钮 ----------------
-        top = QWidget(page)
-        top.setObjectName("Card")
-        top_layout = QVBoxLayout(top)
-        top_layout.setContentsMargins(14, 10, 14, 10)
-        top_layout.setSpacing(7)
-
-        title_row = QHBoxLayout()
-        title_row.setSpacing(8)
-        script_icon = QLabel()
-        script_icon.setPixmap(_make_icon(icons.ICON_FOLDER, styles.TEXT_SECONDARY).pixmap(16, 16))
-        script_icon.setStyleSheet("background: transparent;")
-        title_row.addWidget(script_icon)
-
+        # ---------------- 顶栏脚本 chip（对象在此创建，实际布局在 TopBar） ----------------
+        self._script_name = self._default_script_name()
         self.script_name_edit = QComboBox(page)
+        self.script_name_edit.setObjectName("ScriptChip")
         # 纯下拉选择：不再允许直接输入名称（重命名走「新建脚本」/另存为）
         self.script_name_edit.setEditable(False)
         self.script_name_edit.setMinimumWidth(220)
         self.script_name_edit.setMinimumHeight(30)
         self.script_name_edit.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
-        # 未选中任何脚本时（新录制 / 已释放）显示占位文字；
-        # 不可编辑的 QComboBox 点击整块区域（含文字部分）都会展开下拉列表
         self.script_name_edit.setPlaceholderText("未加载脚本")
         self.script_name_edit.setToolTip("点击下拉选择历史脚本，加载到当前界面。")
-        # 当前脚本名单独保存：纯下拉框无法显示不在列表里的名称
-        self._script_name = self._default_script_name()
         self.script_name_edit.activated.connect(self._on_script_combo_activated)
-        title_row.addWidget(self.script_name_edit, 1)
 
-        # 「新建脚本」：与下拉框并列的显式入口
         self.btn_new_script = QPushButton("新建脚本", page)
         self.btn_new_script.setObjectName("SecondaryButton")
         self.btn_new_script.setIcon(_make_icon(icons.ICON_PLUS, styles.ICON_ON_SECONDARY))
         self.btn_new_script.setIconSize(_TOOL_ICON_SIZE)
         self.btn_new_script.setCursor(Qt.PointingHandCursor)
         self.btn_new_script.setToolTip("新建一个空脚本（会先让你确认名称）")
-        title_row.addWidget(self.btn_new_script)
 
-        # 模式下拉框已移到「回放与脚本」页的回放控制卡（见
-        # ScriptManagerPage._build_play_card）；本页通过
-        # self.mode_combo 引用同一个实例，引用点在 _build_ui。
-        top_layout.addLayout(title_row)
+        # ---------------- 主舞台（聚光区，五态换脸） ----------------
+        self.stage = StageWidget(page)
+        layout.addWidget(self.stage)
+        self.btn_start_record = self.stage.btn_start_record
+        self.btn_start_play = self.stage.btn_start_play
+        self.btn_pause_record = self.stage.btn_pause_record
+        self.btn_stop_record = self.stage.btn_stop_record
+        self.btn_pause_play = self.stage.btn_pause_play
+        self.btn_stop_play = self.stage.btn_stop_play
 
-        # 动作按钮行：本页现在是 10 个按钮挤在一行。默认 1000×700 窗口下
-        # 这一行可用宽度是 876px，而 10 个按钮的理想宽度合计 954px（光左右
-        # 内边距就吃掉 14×2×10=280px），直接塞进卡片会被压得比理想宽度更窄，
-        # 文字被按钮边缘裁掉（实测「打开脚本文件」显示成「开脚本文」、
-        # 「重置指针」丢掉「针」）。这里套一层 #RecordActionBar 容器，把左右
-        # 内边距从全局的 14px 收到 9px、按钮间距从 8px 收到 6px，合计降到
-        # 836px，富余 40px，字号与按钮高度都不变。
-        action_bar = QWidget(page)
-        action_bar.setObjectName("RecordActionBar")
-        button_row = QHBoxLayout(action_bar)
-        button_row.setContentsMargins(0, 0, 0, 0)
-        button_row.setSpacing(6)
-        self.btn_start_record = QPushButton("开始录制", page)
-        self.btn_start_record.setObjectName("PrimaryButton")
-        self.btn_start_record.setIcon(_make_icon(icons.ICON_RECORD, styles.ICON_ON_PRIMARY))
-        self.btn_start_record.setToolTip("全新录制（会覆盖当前步骤列表）")
-        self.btn_append_record = QPushButton("续录脚本", page)
-        self.btn_append_record.setObjectName("SecondaryButton")
-        self.btn_append_record.setIcon(_make_icon(icons.ICON_PLUS, styles.ICON_ON_SECONDARY))
-        self.btn_append_record.setToolTip(
-            "在已有步骤后面接着录：新步骤追加到末尾，原有步骤一条不动。"
-            "列表为空时不可用。")
-        self.btn_pause_record = QPushButton("暂停录制", page)
-        self.btn_pause_record.setObjectName("SecondaryButton")
-        self.btn_pause_record.setToolTip("暂停/继续录制（暂停期间的输入不会记入脚本）")
-        self.btn_stop_record = QPushButton("停止录制", page)
-        self.btn_stop_record.setObjectName("DangerButton")
-        self.btn_start_play = QPushButton("开始回放", page)
-        self.btn_start_play.setObjectName("PrimaryButton")
-        self.btn_start_play.setIcon(_make_icon(icons.ICON_PLAY, styles.ICON_ON_PRIMARY))
-        self.btn_stop_play = QPushButton("停止回放", page)
-        self.btn_stop_play.setObjectName("DangerButton")
-        self.btn_reset_step = QPushButton("重置指针", page)
-        self.btn_reset_step.setObjectName("SecondaryButton")
-        self.btn_reset_step.setIcon(_make_icon(icons.ICON_REFRESH, styles.ICON_ON_SECONDARY))
-        self.btn_reset_step.setToolTip("模式二：把步骤指针复位到开头")
-
-        for btn in (self.btn_start_record, self.btn_append_record,
-                    self.btn_pause_record, self.btn_stop_record,
-                    self.btn_start_play, self.btn_stop_play, self.btn_reset_step):
-            btn.setIconSize(_TOOL_ICON_SIZE)
-            btn.setCursor(Qt.PointingHandCursor)
-            button_row.addWidget(btn)
-        button_row.addStretch(1)
-
-        self.btn_load = QPushButton("打开脚本文件", page)
-        self.btn_load.setObjectName("SecondaryButton")
-        self.btn_load.setToolTip("在资源管理器中打开脚本存放文件夹")
-        self.btn_save_as = QPushButton("另存为…", page)
-        self.btn_save_as.setObjectName("SecondaryButton")
-        self.btn_clear = QPushButton("清空", page)
-        self.btn_clear.setObjectName("DangerButton")
-        for btn in (self.btn_load, self.btn_save_as, self.btn_clear):
-            btn.setCursor(Qt.PointingHandCursor)
-            button_row.addWidget(btn)
-        top_layout.addWidget(action_bar)
-
-        # ---- 录制范围：全屏 / 指定窗口 ----
-        # 刻意不塞进上面那排按钮：那一行已经排满 10 个按钮、可用宽度基本
-        # 用尽，再加控件会把文字挤到裁掉。这里单独占一行，并保持默认「全屏」，
-        # 与原有行为完全一致。
+        # ---------------- 录制范围（紧凑一行） ----------------
         scope_row = QHBoxLayout()
-        scope_row.setSpacing(8)
-        scope_tip = QLabel("录制范围", top)
-        scope_tip.setObjectName("Muted")
+        scope_row.setSpacing(10)
+        scope_tip = QLabel("录制范围", page)
+        scope_tip.setObjectName("Hint")
         scope_row.addWidget(scope_tip)
 
-        self.radio_scope_full = QRadioButton("全屏", top)
-        self.radio_scope_window = QRadioButton("指定窗口", top)
+        self.radio_scope_full = QRadioButton("全屏", page)
+        self.radio_scope_window = QRadioButton("指定窗口", page)
         self.radio_scope_full.setToolTip("录制整个桌面（原有行为）")
         self.radio_scope_window.setToolTip(
             "只录制指定窗口：切到别的窗口时的操作不会记入脚本")
-        self._scope_group = QButtonGroup(top)
+        self._scope_group = QButtonGroup(page)
         self._scope_group.addButton(self.radio_scope_full)
         self._scope_group.addButton(self.radio_scope_window)
         for radio in (self.radio_scope_full, self.radio_scope_window):
             radio.setCursor(Qt.PointingHandCursor)
             scope_row.addWidget(radio)
 
-        self.lbl_scope_target = QLabel("", top)
-        self.lbl_scope_target.setObjectName("Muted")
+        self.lbl_scope_target = QLabel("", page)
+        self.lbl_scope_target.setObjectName("Hint")
         scope_row.addWidget(self.lbl_scope_target)
 
-        self.btn_pick_window = QPushButton("选择窗口", top)
+        self.btn_pick_window = QPushButton("选择窗口", page)
         self.btn_pick_window.setObjectName("SecondaryButton")
         self.btn_pick_window.setCursor(Qt.PointingHandCursor)
         self.btn_pick_window.setToolTip("选择目标窗口（可倒计时抓取当前前台窗口）")
         scope_row.addWidget(self.btn_pick_window)
-        scope_row.addStretch(1)
-        top_layout.addLayout(scope_row)
-
-        self.lbl_scope_hint = QLabel(
-            "指定窗口时：切到其他窗口的操作不会记入脚本。", top)
-        self.lbl_scope_hint.setObjectName("Muted")
-        top_layout.addWidget(self.lbl_scope_hint)
 
         # 严格模式（第四阶段）：窗口判定是否只认目标窗口本身。
-        self.chk_scope_strict = QCheckBox("严格模式（只认目标窗口本身）", top)
+        self.chk_scope_strict = QCheckBox("严格模式（只认目标窗口本身）", page)
         self.chk_scope_strict.setToolTip(
             "关（默认）：目标程序自己的右键菜单、下拉列表、对话框也算「在窗口里」，"
             "所以菜单操作录得到。\n"
@@ -488,7 +438,14 @@ class MainWindow(WindowShell):
             "适合同一个程序会到处弹窗的情况。")
         self.chk_scope_strict.setCursor(Qt.PointingHandCursor)
         self.chk_scope_strict.toggled.connect(self._on_scope_strict_toggled)
-        top_layout.addWidget(self.chk_scope_strict)
+        scope_row.addWidget(self.chk_scope_strict)
+
+        self.lbl_scope_hint = QLabel(
+            "指定窗口时：切到其他窗口的操作不会记入脚本。", page)
+        self.lbl_scope_hint.setObjectName("Hint")
+        scope_row.addWidget(self.lbl_scope_hint)
+        scope_row.addStretch(1)
+        layout.addLayout(scope_row)
 
         # 两个单选都要接：只接「全屏」时，点「指定窗口」只会让全屏变成未选中，
         # 收到的是 toggled(False) 会被直接忽略——选择器与目标文案都不会刷新。
@@ -497,17 +454,11 @@ class MainWindow(WindowShell):
         self.btn_pick_window.clicked.connect(self._on_pick_scope_window)
         self._restore_scope_ui()
 
-        # 第九阶段起：「仅录制点击坐标」与「记录鼠标移动」两个开关已删除，
-        # 录制始终记录鼠标移动（带抖动过滤）+ 点击 + 滚轮 + 键盘。
+        # ---------------- 步骤预览（只读；精细编辑在二级窗口里） ----------------
+        self.step_preview = StepPreviewWidget(page)
+        self.step_preview.open_requested.connect(self.open_step_editor)
+        layout.addWidget(self.step_preview, 1)
 
-        layout.addWidget(top)
-
-        # ---------------- 中部：步骤编辑器 ----------------
-        self.event_list = EventListWidget(page)
-        layout.addWidget(self.event_list, 1)
-
-        # 状态栏已提升为窗口级（见 _build_ui），本页不再单独放置。
-        # 页面最小高度相应调低，保证窗口仍能缩到 820x560 的下限。
         page.setMinimumHeight(380)
         return page
 
@@ -518,50 +469,49 @@ class MainWindow(WindowShell):
         return QSize(self.MIN_WIDTH, self.MIN_HEIGHT)
 
     def _build_status_bar(self, parent: QWidget) -> QWidget:
-        """底部状态栏：当前模式、步骤进度、状态消息、热键提示。"""
+        """底部状态行 36px：chips（事件/步数/时长/模式）+ 消息 + 热键（§2 / §6）。"""
         card = QWidget(parent)
         card.setObjectName("StatusCard")
-        layout = QVBoxLayout(card)
-        layout.setContentsMargins(12, 7, 12, 7)
-        layout.setSpacing(3)
+        card.setFixedHeight(36)
+        layout = QHBoxLayout(card)
+        layout.setContentsMargins(10, 3, 10, 3)
+        layout.setSpacing(6)
 
-        line1 = QHBoxLayout()
-        line1.setSpacing(12)
-        self.mode_label = QLabel("当前模式：未开始")
-        self.mode_label.setObjectName("StatusLabel")
-        line1.addWidget(self.mode_label)
+        self.mode_label = QLabel("模式一 · 原速")
+        self.mode_label.setObjectName("StatusChip")
+        layout.addWidget(self.mode_label)
 
         self.step_label = QLabel("步骤 0 / 0")
-        self.step_label.setObjectName("StepProgress")
-        line1.addWidget(self.step_label)
-
-        # 「未保存」提示：与「步骤 X / X」共用同一套样式（强调色 + 600 字重），
-        # 保证同样醒目；仅在 is_dirty 为真时显示，保存后自动隐藏。
-        self.dirty_label = QLabel("未保存")
-        self.dirty_label.setObjectName("StepProgress")
-        self.dirty_label.setToolTip("当前脚本有尚未写回磁盘的修改")
-        self.dirty_label.setVisible(False)
-        line1.addWidget(self.dirty_label)
+        self.step_label.setObjectName("StatusChip")
+        layout.addWidget(self.step_label)
 
         self.loop_label = QLabel("")
         self.loop_label.setObjectName("Badge")
         self.loop_label.setToolTip("循环回放的当前轮次（只作用于模式一）")
         self.loop_label.setVisible(False)
-        line1.addWidget(self.loop_label)
-        line1.addStretch(1)
+        layout.addWidget(self.loop_label)
 
-        self.event_count_label = QLabel("事件 0 条")
-        self.event_count_label.setObjectName("StatusHint")
-        line1.addWidget(self.event_count_label)
-        layout.addLayout(line1)
+        # 「未保存」提示：仅在 is_dirty 为真时显示，保存后自动隐藏。
+        self.dirty_label = QLabel("未保存")
+        self.dirty_label.setObjectName("StepProgress")
+        self.dirty_label.setToolTip("当前脚本有尚未写回磁盘的修改")
+        self.dirty_label.setVisible(False)
+        layout.addWidget(self.dirty_label)
 
-        self.message_label = QLabel("准备就绪。点击“开始录制”或按热键开始。")
+        # 状态消息：占中间弹性区（放不下的部分悬停可看 tooltip 全文）
+        self.message_label = QLabel("准备就绪")
         self.message_label.setObjectName("StatusHint")
-        layout.addWidget(self.message_label)
+        self.message_label.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        self.message_label.setMinimumWidth(60)
+        layout.addWidget(self.message_label, 1)
+
+        self.event_count_label = QLabel("0 条事件 · 0 步")
+        self.event_count_label.setObjectName("StatusChip")
+        layout.addWidget(self.event_count_label)
 
         self.hotkey_label = QLabel("")
         self.hotkey_label.setObjectName("StatusHint")
-        self.hotkey_label.setWordWrap(True)
+        self.hotkey_label.setSizePolicy(QSizePolicy.Maximum, QSizePolicy.Preferred)
         layout.addWidget(self.hotkey_label)
         return card
 
@@ -666,37 +616,49 @@ class MainWindow(WindowShell):
     # 信号连接
     # ==================================================================
     def _connect_signals(self) -> None:
-        # 侧边栏
-        self.sidebar.record_clicked.connect(lambda: self._show_page(PAGE_RECORD))
-        self.sidebar.library_clicked.connect(lambda: self._show_page(PAGE_SCRIPTS))
-        self.sidebar.quick_clicked.connect(lambda: self._show_page(PAGE_QUICK))
-        self.sidebar.keymap_clicked.connect(lambda: self._show_page(PAGE_KEYMAP))
-        self.sidebar.settings_clicked.connect(lambda: self._show_page(PAGE_SETTINGS))
-        self.sidebar.about_clicked.connect(lambda: self._show_page(PAGE_ABOUT))
+        # Tab 导航（脚本 / 步骤 / 按键映射 / 快捷输入）+ 顶栏图标钮
+        self.tab_bar.library_clicked.connect(lambda: self._show_page(PAGE_SCRIPTS))
+        self.tab_bar.record_clicked.connect(lambda: self._show_page(PAGE_RECORD))
+        self.tab_bar.keymap_clicked.connect(lambda: self._show_page(PAGE_KEYMAP))
+        self.tab_bar.quick_clicked.connect(lambda: self._show_page(PAGE_QUICK))
+        self.top_bar.settings_clicked.connect(lambda: self._show_page(PAGE_SETTINGS))
+        self.top_bar.theme_clicked.connect(self._on_theme_button_clicked)
+        self.top_bar.more_clicked.connect(self._on_more_clicked)
 
-        # 顶部按钮
+        # 舞台传输控制 + 「···」更多面板
         # 用 lambda 包一层：clicked 信号带 checked 参数，直接连到带默认参数的
         # 槽会把 False 当 append 传进去，语义上是错的
         self.btn_start_record.clicked.connect(lambda: self.start_recording())
-        self.btn_append_record.clicked.connect(
-            lambda: self.start_recording(append=True))
+        # 续录脚本按钮在步骤编辑栏，通过 edit_requested("append") 走统一入口
         self.btn_pause_record.clicked.connect(self.toggle_recording_pause)
         self.btn_stop_record.clicked.connect(self.stop_recording)
         self.btn_start_play.clicked.connect(self.start_replay)
+        self.btn_pause_play.clicked.connect(self._toggle_pause)
         self.btn_stop_play.clicked.connect(self.stop_replay)
         self.btn_reset_step.clicked.connect(self.reset_step_pointer)
         self.btn_load.clicked.connect(self.open_script_folder)
         self.btn_save_as.clicked.connect(self.save_script_as)
         self.btn_clear.clicked.connect(self.clear_events)
         self.btn_new_script.clicked.connect(self.create_script)
+        self.btn_duration.clicked.connect(lambda: self._on_edit_action("duration"))
+        self.btn_about.clicked.connect(lambda: self._show_page(PAGE_ABOUT))
+        # 点「···」面板里的任意一项后收起面板
+        for btn in (self.btn_reset_step, self.btn_save_as, self.btn_load,
+                    self.btn_duration, self.btn_clear, self.btn_about):
+            btn.clicked.connect(self.more_panel.hide)
 
         self.mode_combo.currentIndexChanged.connect(self._on_mode_changed)
 
-        # 步骤编辑器
+        # 步骤编辑器（二级窗口里的 ``self.event_list``）
         self.event_list.row_activated.connect(self._on_row_activated)
         self.event_list.edit_requested.connect(self._on_edit_action)
         # 框选 / 按类型全选的结果由列表自己算，主窗口只负责把提示显示到状态栏
         self.event_list.hint.connect(self._set_message)
+        # 主界面只读预览跟随编辑器数据同步
+        self.event_list.steps_changed.connect(self.step_preview.set_steps)
+        self.event_list.highlight_changed.connect(self.step_preview.set_highlight)
+        self.event_list.steps_changed.connect(self.step_studio.refresh_counts)
+        # 二级窗口左侧树形栏的数量跟随编辑器数据同步
 
         # 「回放与脚本」页（原脚本库）
         self.page_library.create_requested.connect(self.create_script)
@@ -719,6 +681,7 @@ class MainWindow(WindowShell):
         self.page_settings.options_saved.connect(self._save_options)
         self.page_settings.exclusive_toggled.connect(self._on_exclusive_toggled)
         self.page_settings.merge_changed.connect(self._on_merge_changed)
+        self.page_settings.theme_changed.connect(self._on_theme_changed)
         # 快捷输入页：保存（含密码/通道/热键）与总开关（立即生效）
         self.page_quick.save_requested.connect(self._save_quick_page)
         self.page_quick.enabled_toggled.connect(self._on_quick_enabled_toggled)
@@ -1901,6 +1864,10 @@ class MainWindow(WindowShell):
                 text += "（未以管理员运行：腾讯系界面可能录不到按键，请用管理员身份启动）"
             self.message_label.setText(text)
             self.event_count_label.setText(f"事件 {total} 条")
+            # 主舞台大计时 + 已捕获计数（录制态）
+            self.stage.set_record_stats(
+                self.recorder.elapsed_ms(),
+                f"已捕获 {total} 条事件 · {len(self._script_steps)} 步")
 
     # ==================================================================
     # 模式一：原速回放
@@ -2005,14 +1972,17 @@ class MainWindow(WindowShell):
             self._scope_wait_shown = False
             self._set_message("目标窗口已回到前台，继续回放…")
 
-    def start_replay(self) -> None:
-        """开始回放：模式一走时间轴，模式二提示使用热键单步。"""
+    def start_replay(self, from_index: Optional[int] = None) -> None:
+        """开始回放：模式一走时间轴，模式二提示使用热键单步。
+
+        ``from_index`` 不为 None 时从指定原始事件下标起播。
+        """
         if self.state in (State.RECORDING, State.RECORD_PAUSED):
             self._set_message("正在录制中，无法回放。请先按停止录制。")
             return
         # 暂停中点「继续回放」：接着暂停处放，绝不能重新载入从头开始。
         # （按钮文案此时就是「继续回放」，语义必须对得上）
-        if self.state is State.PAUSED:
+        if self.state is State.PAUSED and from_index is None:
             self._toggle_pause()
             return
         events = self._current_events()
@@ -2037,8 +2007,12 @@ class MainWindow(WindowShell):
 
         # 接力：模式二单步跑过几步后按回放，从「下一步」接着放（指针在末尾则从头）。
         # 必须在 player.load() 之前取，load 会把指针清零。
-        from_index = self.player.position_from_step_index()
-        resume_step = self.player.step_index if from_index > 0 else 0
+        if from_index is None:
+            from_index = self.player.position_from_step_index()
+            resume_step = self.player.step_index if from_index > 0 else 0
+        else:
+            from_index = max(0, min(int(from_index), len(events) - 1))
+            resume_step = self._step_row_for_raw(from_index) + 1
 
         self.player.load(events, self.script_name())
         self.player.speed = float(self.config.get("player.speed", 1.0) or 1.0)
@@ -2299,9 +2273,13 @@ class MainWindow(WindowShell):
             self._set_message("正在录制中，无法编辑步骤。")
             return
 
-        # 插入步骤：空脚本也允许（作为第 1 步插入）
-        if action == "insert":
-            self.insert_step_at(self.event_list.insert_position())
+        # 续录脚本（步骤编辑栏的「续录脚本」按钮）：在已有步骤末尾接着录；
+        # 空脚本禁用按钮，走不到这里；回放中被点击时给一句提示
+        if action == "append":
+            if self.state in (State.REPLAYING, State.PAUSED):
+                self._set_message("回放中，无法续录脚本。请先停止回放。")
+                return
+            self.start_recording(append=True)
             return
 
         if not self._script_steps:
@@ -2322,8 +2300,8 @@ class MainWindow(WindowShell):
 
         selected = self.event_list.checked_indices()
         if not selected:
-            self._set_message("请先勾选要操作的步骤（点行首复选框、用「全选」或"
-                              "「全选此类型」，也可以直接在列表里按住左键框选）。")
+            self._set_message("请先勾选要操作的步骤（点行首复选框，或用「全选」/"
+                              "「全选此类型」）。")
             return
 
         if action == "delete":
@@ -2521,6 +2499,21 @@ class MainWindow(WindowShell):
         # 编辑后内容可能从无到有（或反之），按钮状态需要同步
         self._set_state(self.state)
 
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
     def _set_steps(self, events: list[dict[str, Any]], steps: list[ep.Step],
                    keep_checked: Optional[list[int]] = None) -> None:
         """把新的步骤序列落到所有相关位置（列表 / 回放器 / 脏标记）。
@@ -2553,15 +2546,16 @@ class MainWindow(WindowShell):
         self.is_dirty = mark_unsaved
         self._set_state(self.state)
 
-    def insert_step_at(self, position: int) -> None:
-        """弹出类型选择 → 编辑弹窗 → 插入新步骤。"""
-        # 第一步：选择步骤类型
-        type_dialog = InsertStepDialog(self, position=position)
-        if type_dialog.exec() != InsertStepDialog.Accepted:
+    def insert_step_of_kind(self, kind: str) -> None:
+        """二级窗口左侧树形栏双击某个类型 → 在当前选中位置插入该类型的新步骤。"""
+        if self.state in (State.RECORDING, State.RECORD_PAUSED):
+            self._set_message("正在录制中，无法编辑步骤。")
             return
-        kind = type_dialog.selected_kind()
+        self.insert_step_at(self.event_list.insert_position(), kind)
 
-        # 第二步：构造默认事件 + 临时 Step，弹出对应的编辑弹窗
+    def insert_step_at(self, position: int, kind: str) -> None:
+        """按给定类型：构造默认事件 → 编辑弹窗 → 插入到指定位置。"""
+        # 第一步：构造默认事件 + 临时 Step，弹出对应的编辑弹窗
         try:
             default_events, default_desc = ep.make_step_events(kind)
         except ep.StepEditError as exc:
@@ -3321,6 +3315,40 @@ class MainWindow(WindowShell):
         self.config.save()
         self.reapply_merge()
 
+    def _on_theme_changed(self, mode: str) -> None:
+        """切换界面主题（设置页入口）：写配置 → 整表换肤一次（§11 R5）。
+
+        换肤路径：``styles.set_theme`` 刷新模块 token（自绘控件下次 paint
+        自动跟随）→ ``QApplication.setStyleSheet`` 与窗口级样式表各替换一次，
+        切换瞬间完成，之后没有任何主题相关的常驻开销。
+        """
+        self.config.set_ui_theme(str(mode))
+        self.config.save()
+        from PySide6.QtWidgets import QApplication
+
+        styles.set_theme(styles.resolve_theme(self.config.ui_theme))
+        qss = styles.build_stylesheet()
+        QApplication.instance().setStyleSheet(qss)
+        self.setStyleSheet(qss)
+        # 自绘控件（顶栏图标钮 / 舞台圆钮）下次 paint 自动取新 token；
+        # 这里补一次重绘与顶栏主题钮图标方向
+        self.top_bar.refresh_theme_icon()
+        for widget in (self.top_bar, self.tab_bar, self.stage, self.event_list):
+            widget.update()
+        names = dict(system="跟随系统", light="浅色", dark="深色")
+        self._set_message(f"界面主题已切换为「{names.get(mode, mode)}」。")
+
+    def _on_theme_button_clicked(self) -> None:
+        """顶栏主题钮（日/月）：浅色 ⇄ 深色 直接切换并写回配置。"""
+        target = "dark" if styles.current_theme() == "light" else "light"
+        self.page_settings.set_theme_combo(target)
+        self._on_theme_changed(target)
+
+    def _on_more_clicked(self) -> None:
+        """顶栏「···」：在按钮下方弹出更多操作面板（续录 / 另存为 / 清空…）。"""
+        btn = self.top_bar.btn_more
+        self.more_panel.popup_at(btn.mapToGlobal(QPoint(0, btn.height())))
+
     def reapply_merge(self) -> None:
         """按当前合并开关重算步骤列表（保留原始事件与时间戳）。"""
         if not self._script_events:
@@ -3449,6 +3477,7 @@ class MainWindow(WindowShell):
         self.btn_pause_record.setEnabled(record_session)
         self.btn_pause_record.setText("继续录制" if state is State.RECORD_PAUSED else "暂停录制")
         self.btn_start_play.setEnabled(editing and has_content)
+        self.btn_pause_play.setEnabled(replaying)
         self.btn_stop_play.setEnabled(replaying)
         self.mode_combo.setEnabled(editing)
         self.btn_reset_step.setEnabled(editing)
@@ -3466,10 +3495,9 @@ class MainWindow(WindowShell):
         # 「释放脚本」只在确实有已加载内容时可用
         self.page_library.btn_release.setEnabled(editing and has_content)
 
-        # 录制中红色脉冲动画；暂停时停止脉冲但仍保持「录制」高亮
-        self.sidebar.set_recording(recording)
-        if record_session:
-            self.sidebar.set_active("record")
+        # 主舞台随五态换脸（唯一常驻动画 = 录制态呼吸点，暂停时停掉）
+        self.stage.set_state(state.value)
+        self.btn_pause_play.setText("继续回放" if state is State.PAUSED else "暂停回放")
 
         if state is State.PAUSED:
             self.btn_start_play.setText("继续回放")
@@ -3558,8 +3586,9 @@ class MainWindow(WindowShell):
             State.REPLAYING: "回放中",
             State.PAUSED: "已暂停",
         }.get(self.state, "就绪")
-        mode_name = "模式二 · 单步热键" if mode == MODE_STEP else "模式一 · 原速回放"
-        self.mode_label.setText(f"当前模式：{mode_name}（{mode_text}）")
+        mode_short = "模式二" if mode == MODE_STEP else "模式一"
+        mode_name = "模式二 · 单步" if mode == MODE_STEP else "模式一 · 原速"
+        self.mode_label.setText(f"{mode_short} · {mode_text}")
 
         total = len(self._script_steps)
         index = self.player.step_index
@@ -3590,9 +3619,7 @@ class MainWindow(WindowShell):
 
         events = self._current_events()
         duration = ep.events_duration_ms(events) / 1000.0
-        self.event_count_label.setText(
-            f"{len(events)} 条事件 · {total} 步 · 时长 {duration:.2f}s"
-        )
+        self.event_count_label.setText(f"{len(events)} 条事件 · {total} 步")
         # 初始化早期状态栏可能还没建完，取不到就跳过
         dirty_label = getattr(self, "dirty_label", None)
         if dirty_label is not None:
@@ -3606,6 +3633,35 @@ class MainWindow(WindowShell):
         self.page_library.set_current_script(
             self._current_script.name if self._current_script else "",
             len(self._current_events()), total, ep.events_duration_ms(events),
+        )
+        # 二级编辑窗口标题跟随当前脚本（窗口开着时）
+        studio = getattr(self, "step_studio", None)
+        if studio is not None and studio.isVisible():
+            studio.set_script_name(
+                self._current_script.name if self._current_script
+                else getattr(self, "_script_name", ""))
+        # —— 主舞台：空闲摘要 / 回放进度环（§9 状态矩阵）——
+        if events:
+            self.stage.set_summary(f"脚本已就绪 · {total} 步 · {duration:.2f}s")
+        else:
+            self.stage.set_summary("未加载脚本 —— 开始录制或载入一个脚本")
+        progress = (index / total) if total else 0.0
+        loop_mode = self.player.loop_mode
+        loop_sub = {"fixed": f"固定 {self.player.loop_count} 轮",
+                    "infinite": "无限循环", "none": ""}.get(loop_mode, "")
+        if self.state in (State.REPLAYING, State.PAUSED):
+            round_main = self.player.loop_progress_text() or (
+                "回放中" if self.state is State.REPLAYING else "已暂停")
+        else:
+            round_main = loop_sub or "就绪"
+        cur_row = self.event_list.highlighted
+        if 0 <= cur_row < total:
+            cur_text = f"当前：{self._script_steps[cur_row].description}"
+        else:
+            cur_text = "当前：—"
+        self.stage.set_replay(
+            progress, round_main, loop_sub,
+            f"步骤 {index}/{total} · {mode_name}", cur_text,
         )
         self._refresh_hotkey_hint()
 
@@ -3624,47 +3680,47 @@ class MainWindow(WindowShell):
             token = key(action)
             return f"{token} {label}" if token else ""
 
+        # 状态行只有 36px 高、一条线排到底：标签一律用短词（2026-12-18 简化，
+        # 避免长文案被截断）
         parts: list[str] = []
         if self.state is State.RECORDING:
-            parts.append(part("record_pause", "暂停录制"))
-            parts.append(part("record_stop", "停止录制"))
+            parts.append(part("record_pause", "暂停"))
+            parts.append(part("record_stop", "停止"))
         elif self.state is State.RECORD_PAUSED:
-            parts.append(part("record_pause", "继续录制"))
-            parts.append(part("record_stop", "停止录制"))
+            parts.append(part("record_pause", "继续"))
+            parts.append(part("record_stop", "停止"))
         elif self.state in (State.REPLAYING, State.PAUSED):
-            parts.append(part("play_toggle", "暂停/继续"))
-            parts.append(part("play_stop", "停止回放"))
+            parts.append(part("play_toggle", "暂停"))
+            parts.append(part("play_stop", "停止"))
         elif self.mode_combo.currentData() == MODE_STEP:
             parts.append(part("step_next", "下一步"))
             parts.append(part("step_prev", "上一步"))
-            parts.append(part("step_reset", "重置指针"))
+            parts.append(part("step_reset", "重置"))
         else:
             # 空闲态：只列「现在按了就有效」的键。停止录制在这里按了没有意义，
             # 所以挪到录制态那两支里显示。
-            parts.append(part("record_start", "开始录制"))
-            parts.append(part("play_toggle", "开始回放"))
-            parts.append(part("pause_toggle", "暂停/继续"))
-            parts.append(part("play_stop", "停止回放"))
-            steps = [key(a) for a in ("step_next", "step_prev") if key(a)]
-            if steps:
-                parts.append(f"{'/'.join(steps)} 单步")
+            parts.append(part("record_start", "录制"))
+            parts.append(part("play_toggle", "回放"))
+            parts.append(part("pause_toggle", "暂停"))
+            parts.append(part("play_stop", "停止"))
+            # 单步键（PageDown/PageUp/Home）只在模式二里列，空闲态文案太长会被截断
             quick = self.config.quick_hotkey_bindings()
             if quick:
                 names = "/".join(key(action) for action in QUICK_HOTKEY_ACTIONS
                                  if action in quick)
-                parts.append(f"{names} 快捷输入")
+                parts.append(f"{names} 快捷")
         parts = [item for item in parts if item]
-        text = "　·　".join(parts) if parts else "尚未设置（到「设置 → 快捷键方案」选一个）"
+        text = " · ".join(parts) if parts else "尚未设置（设置 → 快捷键方案）"
         if self._hotkey_failures:
             text += "　⚠ 部分热键注册失败，请到设置页修改"
         self.hotkey_label.setText(f"热键：{text}")
+        # 舞台空闲态两枚圆钮下方的小字跟随当前绑定
+        self.stage.set_hotkey_labels(key("record_start"), key("play_toggle"))
 
     def _refresh_sidebar_hints(self) -> None:
-        """侧边栏提示语跟随**当前绑定**，并且功能说明在前、热键在后。
+        """Tab 提示语跟随**当前绑定**，功能说明在前、热键在后（原侧边栏提示）。
 
-        用户的抱怨（2026-11-13）：「鼠标指针停到 tab 上面提示也是热键居前」，
-        而且键是写死的——改了键提示还是旧的。现在改成两行：第一行说这一页
-        干什么，第二行才列当前按键；一个键都没绑时明确写「未设置」。
+        一个键都没绑时明确写「未设置」；提示挂在 Tab 按钮上（新外壳没有侧栏）。
         """
         def label(action: str) -> str:
             token = self.config.hotkey(action)
@@ -3685,16 +3741,17 @@ class MainWindow(WindowShell):
                   ("quick_pwd_2", "密码 2"), ("quick_pwd_3", "密码 3"))
                  if label(a)]
 
-        self.sidebar.btn_library.setToolTip(tip(
+        self.tab_bar.btn_library.setToolTip(tip(
             "回放与脚本", "选择脚本 · 循环设置 · 开始/停止回放", playback))
-        self.sidebar.btn_record.setToolTip(tip(
+        self.tab_bar.btn_record.setToolTip(tip(
             "录制与步骤编辑", "录制 · 步骤列表 · 插入/编辑/批量操作", record))
-        self.sidebar.btn_quick.setToolTip(tip(
+        self.tab_bar.btn_quick.setToolTip(tip(
             "快捷输入", "把一段文本逐字符敲进当前输入框", quick))
 
     def _set_message(self, text: str) -> None:
-        """更新状态栏消息。"""
+        """更新状态栏消息（同时挂完整 tooltip，放不下时悬停可看全）。"""
         self.message_label.setText(text)
+        self.message_label.setToolTip(text)
         log.debug("status: %s", text)
 
     def _current_events(self) -> list[dict[str, Any]]:
@@ -3785,14 +3842,26 @@ class MainWindow(WindowShell):
             return True
         return bool(re.match(r"^录制-\d{8}-\d{6}$", name))
 
+    def open_step_editor(self) -> None:
+        """打开二级窗口做精细编辑（主界面步骤区保留只读预览）。
+
+        非模态：编辑时主窗口的状态栏提示、舞台进度等照常工作，预览随
+        ``event_list.steps_changed`` 自动刷新。
+        """
+        script_name = (self._current_script.name if self._current_script
+                       else getattr(self, "_script_name", ""))
+        self.step_studio.set_script_name(script_name or "")
+        self.step_studio.show()
+        self.step_studio.raise_()
+        self.step_studio.activateWindow()
+
     def _show_page(self, index: int) -> None:
-        """切换主内容区页面并同步侧边栏高亮。"""
+        """切换主内容区页面并同步 Tab 高亮（设置/关于不占 Tab，全不选中）。"""
         self.pages.setCurrentIndex(index)
-        self.sidebar.set_active({
+        self.tab_bar.set_active({
             PAGE_SCRIPTS: "library", PAGE_RECORD: "record",
             PAGE_QUICK: "quick", PAGE_KEYMAP: "keymap",
-            PAGE_SETTINGS: "settings", PAGE_ABOUT: "about",
-        }.get(index, "library"))
+        }.get(index, ""))
         if index == PAGE_SETTINGS:
             self.page_settings.load_from_config(self.config)
         elif index == PAGE_KEYMAP:
@@ -3980,6 +4049,11 @@ class MainWindow(WindowShell):
             log.debug("关闭按键映射失败", exc_info=True)
         try:
             self.hotkeys.stop()
+        except Exception:  # pragma: no cover
+            pass
+        # 二级编辑窗口一并关闭（它是独立顶层窗口，不随主窗口自动隐藏）
+        try:
+            self.step_studio.close()
         except Exception:  # pragma: no cover
             pass
         self._save_window_geometry()

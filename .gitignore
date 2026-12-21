@@ -20,6 +20,11 @@ installer/打包发布步骤.md
 提示词.txt
 PROJECT_BIBLE.md
 
+# 忽略 GUI 设计规范与方案文件（只留在本地工作副本，不入库/不上传 GitHub）
+DESIGN_LANGUAGE.md
+gui_redesign/
+macrosmith-window-scope-plan/
+
 # 忽略运行时数据（根目录的 data 文件夹）
 data/
 

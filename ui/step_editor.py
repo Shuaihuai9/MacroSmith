@@ -132,7 +132,7 @@ class _BaseEditDialog(QDialog):
         super().__init__(parent)
         self.setWindowTitle(title)
         self.setModal(True)
-        self.setMinimumWidth(430)
+        self.setMinimumWidth(480)        # §7.1 中档 480
         # 显式套一次全局样式：保证弹窗里的按钮/输入框与主界面完全一致，
         # 不出现原生 Windows 灰色按钮。
         styles.apply_to_dialog(self)

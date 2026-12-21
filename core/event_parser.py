@@ -1664,6 +1664,133 @@ def _renormalize(events: Sequence[dict[str, Any]],
         return steps_to_events(build_steps(normalize_timestamps(events)))
     return steps_to_events(build_steps(layout_with_gaps(events, gaps)))
 
+def even_step_gaps(events: Sequence[dict[str, Any]],
+                   gap_ms: Optional[int] = None) -> list[dict[str, Any]]:
+    """等间隔重排（剪辑台「对齐」工具）：保留各步动作时长与内部节奏，
+    把步间空白统一成 ``gap_ms``（默认取当前平均步间间隔）。
+
+    首步之前的起始偏移保持原样；不足 2 个步骤时原样返回。
+    """
+    events = [dict(e) for e in events]
+    steps = build_steps(events)
+    if len(steps) < 2:
+        return events
+    gaps = step_gaps(steps)
+    if gap_ms is None:
+        gap_ms = int(round(sum(gaps[1:]) / max(1, len(gaps) - 1)))
+    new_gaps = [gaps[0]] + [max(0, int(gap_ms))] * (len(gaps) - 1)
+    return layout_with_gaps(events, new_gaps)
+
+
+def compact_step_gaps(events: Sequence[dict[str, Any]]) -> list[dict[str, Any]]:
+    """压缩间隔：所有步间空白清零、首步也从 0 开始，各步首尾相接。"""
+    events = [dict(e) for e in events]
+    steps = build_steps(events)
+    if len(steps) < 2:
+        return events
+    return layout_with_gaps(events, [0] * len(steps))
+
+
+def extract_step_events(steps: Sequence[Step],
+                        indices: Sequence[int]) -> list[dict[str, Any]]:
+    """抽出若干步骤的事件（深拷贝），时间平移到 0 起始，供复制/剪切/粘贴。
+
+    每步首事件打上 :data:`BOUNDARY_KEY` 边界标记，粘贴后保持步骤粒度，
+    不会被自动合并粘成一步。空选择返回空列表。
+    """
+    picked: list[Step] = []
+    for i in sorted({int(x) for x in indices}):
+        if 0 <= i < len(steps):
+            picked.append(steps[i])
+    if not picked:
+        return []
+    base = min(int(s.t_start) for s in picked)
+    out: list[dict[str, Any]] = []
+    for step in picked:
+        chunk = [dict(e) for e in step.events]
+        if not chunk:
+            continue
+        for item in chunk:
+            item["t"] = max(0, int(item.get("t") or 0) - base)
+        chunk[0][BOUNDARY_KEY] = True
+        out.extend(chunk)
+    return out
+
+
+def insert_copied_events(steps: Sequence[Step],
+                         copied: Sequence[dict[str, Any]],
+                         after_index: int = -1,
+                         gap_ms: int = 50) -> list[dict[str, Any]]:
+    """把 ``extract_step_events`` 得到的事件插到第 ``after_index`` 步之后。
+
+    ``after_index < 0`` 表示插到最前面；返回新的事件序列。插入点之后的
+    原有步骤整体后移，保持它们与粘贴块之间、以及它们彼此之间的间隔。
+    """
+    all_events = steps_to_events(steps)
+    copied = [dict(e) for e in copied if isinstance(e, dict)]
+    if not copied:
+        return all_events
+    if 0 <= after_index < len(steps):
+        insert_raw = int(steps[after_index].raw_end)
+        base_t = int(steps[after_index].t_end) + max(0, int(gap_ms))
+    else:
+        insert_raw = 0
+        base_t = 0
+    insert_raw = max(0, min(insert_raw, len(all_events)))
+    pasted: list[dict[str, Any]] = []
+    for item in copied:
+        item = dict(item)
+        item["t"] = base_t + int(item.get("t") or 0)
+        pasted.append(item)
+    pasted_end = max(int(e.get("t") or 0) for e in pasted)
+    tail = all_events[insert_raw:]
+    if tail:
+        old_next = int(tail[0].get("t") or 0)
+        new_next = pasted_end + max(0, int(gap_ms))
+        shift = new_next - old_next
+        if shift:
+            for item in tail:
+                item["t"] = int(item.get("t") or 0) + shift
+    return all_events[:insert_raw] + pasted + tail
+
+
+def split_step_at(steps: Sequence[Step], index: int,
+                  at_ms: int) -> list[dict[str, Any]]:
+    """在时间 ``at_ms`` 处把第 ``index`` 步拆成两个步骤（仅多击/连击步骤可拆）。
+
+    时间指针必须落在该步骤的起止之间、且落在两次点击之间；拆分后的两步
+    各自保留点击节奏，并带边界标记（不会被自动合并粘回去）。
+    """
+    steps = list(steps)
+    if not 0 <= index < len(steps):
+        raise StepEditError("步骤下标越界")
+    step = steps[index]
+    if not (int(step.t_start) < int(at_ms) < int(step.t_end)):
+        raise StepEditError("时间指针要落在该步骤的时间范围内才能拆分")
+    pairs = _click_pairs(step.events)
+    if len(pairs) <= 1:
+        raise StepEditError("这一步只有一次点击，无法拆分（仅连击 / 多击步骤支持）")
+    left = [pr for pr in pairs if int(pr[0].get("t") or 0) < int(at_ms)]
+    if not left or len(left) >= len(pairs):
+        raise StepEditError("时间指针要落在两次点击之间才能拆分")
+    right = pairs[len(left):]
+
+    def pack(group) -> list[dict[str, Any]]:
+        base = int(group[0][0].get("t") or 0)
+        out: list[dict[str, Any]] = []
+        for press, release in group:
+            t0 = int(press.get("t") or 0) - base
+            hold = max(1, int(release.get("t") or 0) - int(press.get("t") or 0))
+            button = str(press.get("button") or "left")
+            x, y = int(press.get("x") or 0), int(press.get("y") or 0)
+            out.append(make_click_event(t0, "press", button, x, y))
+            out.append(make_click_event(t0 + hold, "release", button, x, y))
+        return out
+
+    return replace_step_with_many(steps, index, [pack(left), pack(right)],
+                                  kind="click")
+
+
 def events_duration_ms(events: Sequence[dict[str, Any]]) -> int:
     """事件序列的总时长（最后一条事件的时间戳）。"""
     if not events:

@@ -218,6 +218,30 @@ def process_dpi() -> int:
         return 96
 
 
+def windows_prefers_dark() -> bool:
+    """Windows 是否处于「深色应用模式」（设置 → 个性化 → 颜色）。
+
+    读注册表 ``AppsUseLightTheme``：0 = 深色，1 = 浅色。
+    读不到（旧系统 / 权限异常）时按浅色处理，调用方不需要关心失败。
+    """
+    if not IS_WINDOWS:
+        return False
+    try:
+        import winreg
+
+        key = winreg.OpenKey(
+            winreg.HKEY_CURRENT_USER,
+            r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize",
+        )
+        try:
+            value, _ = winreg.QueryValueEx(key, "AppsUseLightTheme")
+        finally:
+            winreg.CloseKey(key)
+        return int(value) == 0
+    except Exception:
+        return False
+
+
 # ---------------------------------------------------------------------------
 # 应用图标
 # ---------------------------------------------------------------------------

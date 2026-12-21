@@ -224,6 +224,7 @@ class SettingsPage(QWidget):
     options_saved = Signal(dict)      # {player.*: 值}
     exclusive_toggled = Signal(bool)  # 热键独占模式开关
     merge_changed = Signal(bool, bool)  # (自动合并组合键, 自动合并双击/三击)
+    theme_changed = Signal(str)       # 界面主题（system / light / dark），立即换肤
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -252,6 +253,9 @@ class SettingsPage(QWidget):
         layout = QVBoxLayout(inner)
         layout.setContentsMargins(0, 0, 6, 0)
         layout.setSpacing(12)
+
+        # ----------------------- 界面 -----------------------
+        layout.addWidget(self._build_theme_group())
 
         # ----------------------- 快捷键方案 -----------------------
         layout.addWidget(self._build_profile_group())
@@ -420,6 +424,63 @@ class SettingsPage(QWidget):
         buttons.addWidget(self.btn_save)
         outer.addLayout(buttons)
 
+    # ------------------------------------------------------------------
+    # 界面（设计语言第 1 期）
+    # ------------------------------------------------------------------
+    #: 主题选项（配置值 ↔ 显示名）；「跟随系统」在启动时解析一次
+    _THEME_ITEMS: tuple[tuple[str, str], ...] = (
+        ("system", "跟随系统"),
+        ("light", "浅色"),
+        ("dark", "深色"),
+    )
+
+    def _build_theme_group(self) -> QGroupBox:
+        """「界面」分组：浅色 / 深色 / 跟随系统（DESIGN_LANGUAGE §10）。
+
+        选中立即换肤并写配置（与热键独占开关同一即时生效范式）；
+        换肤由主窗口统一执行：整表 setStyleSheet 一次，无常驻开销。
+        """
+        group = QGroupBox("界面")
+        form = QFormLayout(group)
+        form.setLabelAlignment(Qt.AlignLeft | Qt.AlignVCenter)
+        form.setHorizontalSpacing(16)
+        form.setVerticalSpacing(8)
+
+        row = QWidget()
+        lay = QHBoxLayout(row)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setSpacing(8)
+
+        self.combo_theme = QComboBox()
+        self.combo_theme.setFixedWidth(160)
+        self.combo_theme.setToolTip(
+            "深色 / 浅色外观。选「跟随系统」时按 Windows 的深浅色应用模式自动确定，\n"
+            "切换系统主题后需重新启动宏匠才会跟上。")
+        for key, label in self._THEME_ITEMS:
+            self.combo_theme.addItem(label, key)
+        self.combo_theme.currentIndexChanged.connect(self._on_theme_changed)
+        lay.addWidget(self.combo_theme)
+
+        tip = QLabel("立即生效；深浅两套为同一套设计语言")
+        tip.setObjectName("Hint")
+        lay.addWidget(tip, 1)
+
+        form.addRow("主题", row)
+        return group
+
+    def _on_theme_changed(self, index: int) -> None:
+        mode = self.combo_theme.itemData(index) or "system"
+        self.theme_changed.emit(str(mode))
+
+    def set_theme_combo(self, mode: str) -> None:
+        """外部（顶栏主题钮）切换主题后同步下拉框，不触发换肤信号。"""
+        for i, (key, _label) in enumerate(self._THEME_ITEMS):
+            if key == mode:
+                self.combo_theme.blockSignals(True)
+                self.combo_theme.setCurrentIndex(i)
+                self.combo_theme.blockSignals(False)
+                break
+
     def _build_profile_group(self) -> QGroupBox:
         """「快捷键方案」：整套绑定一起切换。
 
@@ -517,6 +578,14 @@ class SettingsPage(QWidget):
         """从配置对象读取当前值填充界面。"""
         for action, edit in self._edits.items():
             edit.set_token(config.hotkey(action))
+        # 主题下拉（blockSignals：装配期间不触发「立即换肤」）
+        theme = config.ui_theme
+        for i, (key, _label) in enumerate(self._THEME_ITEMS):
+            if key == theme:
+                self.combo_theme.blockSignals(True)
+                self.combo_theme.setCurrentIndex(i)
+                self.combo_theme.blockSignals(False)
+                break
         self.chk_exclusive.blockSignals(True)
         self.chk_exclusive.setChecked(bool(config.get("hotkey_exclusive", True)))
         self.chk_exclusive.blockSignals(False)

@@ -112,7 +112,7 @@ class InsertStepDialog(QDialog):
         super().__init__(parent)
         self.setWindowTitle("插入新步骤")
         self.setModal(True)
-        self.setMinimumWidth(380)
+        self.setMinimumWidth(480)        # §7.1 中档 480
         styles.apply_to_dialog(self)
 
         outer = QVBoxLayout(self)

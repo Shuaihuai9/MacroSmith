@@ -193,12 +193,9 @@ def main() -> int:
             pixmap = window.grab()
             path = OUT_DIR / name
             pixmap.save(str(path))
-            item = window.event_list.table.item(window.event_list.highlighted, 3) \
-                if window.event_list.highlighted >= 0 else None
             print(f"已保存 {path}（{pixmap.width()}x{pixmap.height()}）"
                   f" [page={window.pages.currentIndex()}"
                   f" highlight={window.event_list.highlighted}"
-                  f" bg={item.background().color().name() if item else '-'}"
                   f" total={len(window._script_steps)}]")
 
         return inner

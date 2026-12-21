@@ -205,6 +205,11 @@ def main() -> int:
     # 中文会显示成方框；这里显式注册一次中文字体。
     ensure_cjk_font()
 
+    config = Config()
+
+    # 设计语言第 1 期：按配置解析主题（system→跟随系统深浅色），一次性换肤。
+    # 切换只在启动/设置页发生，无常驻双样式（DESIGN_LANGUAGE §11 R5）。
+    styles.set_theme(styles.resolve_theme(config.ui_theme))
     app.setStyleSheet(styles.build_stylesheet())
 
     # 应用图标：窗口左上角 / 任务栏按钮 / Alt+Tab 都会使用它
@@ -215,7 +220,6 @@ def main() -> int:
     else:
         log.warning("未找到 assets/icon.ico，使用系统默认图标")
 
-    config = Config()
     # 把当前生效的配置路径写进日志，便于排查“开发版/发布版配置不一致”的问题
     log.info("配置文件：%s", config.path)
     log.info("脚本目录：%s", config.scripts_path())
@@ -283,7 +287,7 @@ def run_startup_check(app, window, log) -> int:
     from core.platform import get_backend
     from ui.main_window import (PAGE_KEYMAP, PAGE_QUICK, PAGE_SCRIPTS,
                                 PAGE_SETTINGS)
-    from ui.styles import SIDEBAR_WIDTH, build_stylesheet
+    from ui.styles import build_stylesheet
     from utils.win_utils import load_app_icon
 
     icon = load_app_icon()
@@ -375,10 +379,14 @@ def run_startup_check(app, window, log) -> int:
         ("按键映射已接入热键钩子", window.hotkeys.map_wired
          or not get_backend().caps.window_scope,
          "复用同一个低级键盘钩子，分发顺序：功能热键 → 映射键 → 放行"),
-        ("侧边栏宽度", window.sidebar.width() == SIDEBAR_WIDTH,
-         f"{window.sidebar.width()}px（期望 {SIDEBAR_WIDTH}px）"),
-        ("侧边栏无「回放」入口", not hasattr(window.sidebar, "btn_play"),
-         "已移除"),
+        ("顶栏与 Tab 导航", (window.top_bar.height() == 52
+                        and window.tab_bar.height() == 40
+                        and len(window.tab_bar._buttons) == 4),
+         "52px 顶栏（wordmark + 脚本 chip + 主题/···/设置）+ 40px Tab 行"
+         "（脚本 / 步骤 / 按键映射 / 快捷输入）"),
+        ("顶栏三枚图标钮", all(hasattr(window.top_bar, n) for n in
+                         ("btn_theme", "btn_more", "btn_settings")),
+         "主题切换（日/月）· 「···」更多 · 设置（设置与关于不占 Tab）"),
         ("应用图标", icon is not None and not icon.isNull(),
          "assets/icon.ico" if icon is not None else "未加载"),
         ("回放控制就绪", all(hasattr(page, n) for n in
@@ -394,11 +402,12 @@ def run_startup_check(app, window, log) -> int:
         ("全局状态栏", (len(window.findChildren(QWidget, "StatusCard")) == 1
          and window.status_bar.parentWidget().parentWidget() is window.content_host),
          "只创建一次，挂在窗口底部，两个页面共享"),
-        ("步骤编辑器就绪", window.event_list.table.columnCount() == 5,
-         f"{window.event_list.table.columnCount()} 列（复选框/序号/类型/内容/时间）"),
-        ("步骤参数编辑入口", all(hasattr(window.event_list, n) for n in
-                             ("btn_edit_step", "btn_duration")),
-         "编辑这一步 / 重设总时长（改时间已并入「编辑这一步」弹窗）"),
+        ("步骤编辑器就绪（列表）", (hasattr(window.event_list, "table")
+                            and window.event_list.table.columnCount() == 5),
+         "步骤列表（勾选 / 序号 / 类型 / 内容 / 时间），按步骤序号排序"),
+        ("步骤参数编辑入口", (hasattr(window.event_list, "btn_edit_step")
+                       and hasattr(window, "btn_duration")),
+         "详情卡「编辑这一步」+「···」菜单「重设总时长…」（改时间已并入「编辑这一步」弹窗）"),
         ("脚本库就绪", page.table.columnCount() == 4,
          f"{page.table.columnCount()} 列"),
         ("历史脚本下拉框", (not combo.isEditable()) and window.btn_new_script.isEnabled(),
@@ -431,11 +440,9 @@ def run_startup_check(app, window, log) -> int:
                         == bool(window._script_steps)),
          "有步骤时可用、空脚本禁用；新步骤接在末尾，原有步骤不动"),
         ("步骤批量选择", (window.event_list.kind_combo.count() == 6
-                    and window.event_list.table.selectionBehavior()
-                    == QAbstractItemView.SelectRows
-                    and window.event_list.table.selectionMode()
-                    == QAbstractItemView.ExtendedSelection),
-         "类型下拉 6 种 + 「全选此类型」；表格整行扩展选择，可按住左键框选"),
+                    and hasattr(window.event_list, "btn_select_kind")
+                    and hasattr(window.event_list, "btn_invert")),
+         "类型下拉 6 种 + 「全选此类型」/「全选」/「反选」；列表第一列复选框可逐行勾选"),
         ("任务栏状态徽标", badge_ok and window._base_icon is not None,
          "录制红点 / 暂停琥珀双竖条 / 回放绿三角，空闲不叠徽标；只换图标不改标题"),
         ("状态提示音", sound_ok and window.config.get("sound.enabled", True),

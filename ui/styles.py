@@ -1,67 +1,217 @@
-"""现代极简卡片风格：配色常量与全局 QSS。
+"""设计语言 token 与双主题 QSS（2026-12-17 设计语言第 1 期落地）。
+
+权威规范见项目根目录 ``DESIGN_LANGUAGE.md``（§1 色板 / §10 深色模式 / §11 性能预算）。
 
 设计基调
 --------
-* 浅色主题、留白充足、卡片式布局（白底 + 1px 浅边框 + 柔和圆角）
-* 强调色克制：低饱和度蓝 ``#4A6CF7``（用于选中态 / 徽标 / 侧边栏激活）
-* 按钮统一为**蓝色单色系**（主操作实心蓝 / 次操作浅蓝填充 / 工具透明幽灵 /
-  危险蓝边描边）；全界面只出现蓝与中性灰，不出现红绿橙，也不残留原生灰按钮
-* 没有立体阴影堆叠，按钮/输入框都是扁平风格
-* 分割线极浅（``#EAEAEA``），不与内容抢视线
+* 浅色 + 深色两套完整 token，切换 = 整表替换 QSS 一次（§11 R5：不预渲染双主题、
+  不常驻双样式，切换瞬间一次性 ``setStyleSheet``）
+* 颜色一律来自 token 表；模块级常量（ACCENT/TEXT/…）在 ``set_theme()`` 时同步刷新，
+  自绘控件（sidebar/event_list/icons 等）在 paint 时按属性读取，因此能跟随换肤
+* 色族 ≤3：蓝主族 + 中性灰阶 + 状态三色（danger/ok/warn），不引入其它色相
+* 按钮六档语义（§4）：主实心 / 次浅填充 / 幽灵 / 图标钮 / 传输圆钮 / 危险描边
+* 阴影克制：QSS 不用投影，层次靠 1px 边框 + 底色分层（§11 R4 禁阴影特效）
 """
 
+from __future__ import annotations
 
 # ---------------------------------------------------------------------------
-# 配色常量
+# 双主题 token 表（DESIGN_LANGUAGE §1.1 / §1.3 / §8 轨道类型色）
 # ---------------------------------------------------------------------------
-ACCENT = "#4A6CF7"           # 强调色（低饱和蓝）
-ACCENT_HOVER = "#3E5DE0"     # 悬停
-ACCENT_PRESS = "#3550C8"     # 按下
-ACCENT_LIGHT = "#EEF1FE"     # 极浅蓝（选中行 / 标签底色）
-ACCENT_BORDER = "#C9D4FB"    # 浅蓝描边
+# 值全部是 QColor 可解析的十六进制（rgba 合成已折算成不透明近似色）。
+THEME_LIGHT: dict[str, str] = {
+    # —— 基础面 ——
+    "bg":            "#F6F7F9",   # 窗口底
+    "surface":       "#FFFFFF",   # 卡片 / 弹窗 / 输入框底
+    "surface2":      "#EFF2F8",   # 次级底（轨道床、表头、禁用底）——带一丝蓝调更透气
+    "border":        "#E2E6EE",   # 1px 分隔与描边（偏冷的柔灰，与蓝主族同族）
+    "borderStrong":  "#C9D1DD",   # 输入框描边（比 border 明显）
+    "text":          "#17181C",   # 主文字
+    # 小字 / 辅助文字（2026-12-18 换更清晰的一套）：对比度 ≥ 4.5:1（12px 也看得清）
+    "textSub":       "#4A5260",   # 辅助文字 / 小字统一（约 7.3:1）
+    "textMuted":     "#6B7382",   # 弱提示 / 禁用文字（约 4.5:1）
+    # —— 主族（蓝）——
+    "accent":        "#2B5CE6",
+    "accentHover":   "#2450D6",
+    "accentPress":   "#1C46C4",
+    "accentSoft":    "#E7EDFB",   # 次操作按钮底 / 选中行底
+    "accentSoftHover": "#D9E3FA",
+    "accentSoftPress": "#C7D6F7",
+    "accentBorder":  "#C9D4FB",   # 浅蓝描边（DialogPreview 等）
+    # —— 状态三色 ——
+    "danger":        "#E5484D",
+    "dangerHover":   "#D93B40",
+    "dangerSoft":    "#FDEBEC",
+    "ok":            "#30A46C",
+    "warn":          "#D97706",   # 连击块 / 录制暂停
+    # —— 侧边栏 ——
+    "sidebarBg":     "#F0F2F8",
+    "sidebarHover":  "#E4E9F2",
+    "sidebarActive": "#E7EDFB",
+    # —— 悬停 / 滚动条 / 表头 等内部面 ——
+    "hoverBg":       "#E9EEF7",   # 悬停带淡蓝，不再是死灰
+    "pressBg":       "#DCE4F2",
+    "fieldDisabled": "#EFF2F8",
+    "headerBg":      "#F7F9FC",
+    "scrollHandle":  "#C9D0DB",
+    "scrollHandleHover": "#ADB7C5",
+    "tooltipBg":     "#2A2F36",   # 浅色下 tooltip 与页面反色（§6）
+    "tooltipText":   "#FFFFFF",
+    "tooltipBorder": "#2A2F36",
+    "onAccent":      "#FFFFFF",   # 实心蓝上的文字 / 图标
+    # —— 舞台渐变底（§9：自上而下微微沉入淡蓝，聚光感）——
+    "stageGlow":     "#F2F7FE",
+    # —— 按钮六档（§4）——
+    "btnPrimary":    "#2B5CE6",
+    "btnPrimaryHover": "#2450D6",
+    "btnPrimaryPress": "#1C46C4",
+    "btnSecondary":  "#E7EDFB",
+    "btnSecondaryHover": "#D9E3FA",
+    "btnSecondaryPress": "#C7D6F7",
+    "btnGhostText":  "#4F5765",   # 2026-12-18：幽灵档文字加深（原 #6B7280 偏浅）
+    "btnGhostHover": "#E9EEF7",
+    "btnGhostPress": "#DCE4F2",
+    "btnDisabledBg": "#EEF1F6",
+    "btnDisabledText": "#9AA0A9",
+    # —— 按钮描边（2026-12-18：全部按钮统一带 1px 边框）——
+    "btnPrimaryBorder": "#1C46C4",
+    "btnSecondaryBorder": "#B9C8F5",
+    "btnGhostBorder": "#C9CED6",
+    "btnDisabledBorder": "#E1E4E9",
+    # —— 剪辑台轨道块类型色（§8，浅色值）——
+    "trackMove":     "#8A99B5",
+    "trackClick":    "#2FA46B",
+    "trackWheel":    "#1895B5",
+    "trackRepeat":   "#D97706",
+    "trackKey":      "#6B7588",
+    "trackCombo":    "#2B5CE6",
+}
 
-ROOT_BG = "#F7F7F8"          # 主背景（浅灰白）
-CARD = "#FFFFFF"             # 卡片 / 面板背景
-SIDEBAR_BG = "#F3F3F3"       # 侧边栏背景（极浅灰）
-SIDEBAR_HOVER = "#E8E8EA"    # 侧边栏按钮悬停
-SIDEBAR_ACTIVE = "#E4E8FB"   # 侧边栏按钮激活底色
+THEME_DARK: dict[str, str] = dict(THEME_LIGHT)
+THEME_DARK.update({
+    # —— 基础面 ——
+    "bg":            "#0F1216",
+    "surface":       "#171B21",
+    "surface2":      "#202836",
+    "border":        "#2C3542",
+    "borderStrong":  "#414D5E",
+    "text":          "#E8EBEF",
+    # 小字 / 辅助文字（暗色配对，同样保证 ≥ 4.5:1）
+    "textSub":       "#AEB6C4",   # 辅助文字 / 小字统一（约 8.4:1）
+    "textMuted":     "#848D9C",   # 弱提示 / 禁用文字（约 5.2:1）
+    # —— 主族（蓝，暗色提亮保对比度）——
+    "accent":        "#5B8DEF",
+    "accentHover":   "#7BA3F7",
+    "accentPress":   "#4577E0",
+    "accentSoft":    "#222D42",   # rgba(91,141,239,.16) over surface 的不透明近似
+    "accentSoftHover": "#2B3A54",
+    "accentSoftPress": "#35476A",
+    "accentBorder":  "#3A4C6E",
+    # —— 状态三色（暗色提亮）——
+    "danger":        "#FF6B6E",
+    "dangerHover":   "#FF8285",
+    "dangerSoft":    "#31262C",   # rgba(255,107,110,.14) over surface 近似
+    "ok":            "#4ADE80",
+    "warn":          "#F5A623",
+    # —— 侧边栏 ——
+    "sidebarBg":     "#151B24",
+    "sidebarHover":  "#263040",
+    "sidebarActive": "#222D42",
+    # —— 悬停 / 滚动条 / 表头 ——
+    "hoverBg":       "#28323F",
+    "pressBg":       "#333F4F",
+    "fieldDisabled": "#202836",
+    "headerBg":      "#1D232D",
+    "scrollHandle":  "#3D4856",
+    "scrollHandleHover": "#4F5C6E",
+    "tooltipBg":     "#242C36",
+    "tooltipText":   "#E8EBEF",
+    "tooltipBorder": "#414D5E",
+    "onAccent":      "#FFFFFF",
+    # —— 舞台渐变底 ——
+    "stageGlow":     "#121A26",
+    # —— 按钮 ——
+    "btnPrimary":    "#5B8DEF",
+    "btnPrimaryHover": "#7BA3F7",
+    "btnPrimaryPress": "#4577E0",
+    "btnSecondary":  "#222D42",
+    "btnSecondaryHover": "#2B3A54",
+    "btnSecondaryPress": "#35476A",
+    "btnGhostText":  "#A0A9B8",
+    "btnGhostHover": "#28323F",
+    "btnGhostPress": "#333F4F",
+    "btnDisabledBg": "#252D3A",
+    "btnDisabledText": "#5A6270",
+    # —— 按钮描边（暗色配对）——
+    "btnPrimaryBorder": "#4577E0",
+    "btnSecondaryBorder": "#3A4C6E",
+    "btnGhostBorder": "#414D5E",
+    "btnDisabledBorder": "#2A323E",
+    # —— 轨道块类型色（§8 暗色列）——
+    "trackMove":     "#5A7BA6",
+    "trackClick":    "#39D98A",
+    "trackWheel":    "#3EC5D6",
+    "trackRepeat":   "#F5A623",
+    "trackKey":      "#9AA6BF",
+    "trackCombo":    "#5B8DEF",
+})
 
-TEXT = "#1A1A1A"             # 主文字（深灰黑）
-TEXT_SECONDARY = "#7A7A7A"   # 次要文字 / 所有「小字」统一用这个（2026-12-17）
-TEXT_MUTED = "#8C8C8C"       # 弱提示文字（原 #A6A6A6 太浅看不清，已加深）
-BORDER = "#EAEAEA"           # 分割线 / 边框
-BORDER_STRONG = "#DCDCDC"    # 需要更明显时的边框
-HOVER_BG = "#F2F2F3"         # 通用悬停背景
-FIELD_BG = "#FFFFFF"         # 输入框背景
+#: 合法主题名（"light" / "dark"；"system" 由配置层解析后再进来）
+THEME_NAMES: tuple[str, ...] = ("light", "dark")
 
-DANGER = "#E5484D"           # 危险操作（删除）
-DANGER_HOVER = "#D93B40"
-DANGER_LIGHT = "#FDEDEE"
-SUCCESS = "#2FA36B"          # 状态绿（仅用于状态点，不是主强调色）
-RECORD_RED = "#E5484D"       # 录制脉冲点
+_current: dict[str, str] = THEME_LIGHT
+
 
 # ---------------------------------------------------------------------------
-# 按钮蓝色单色系（所有界面统一）
+# 模块级常量（兼容全部既有调用点：QSS 引用 + 自绘控件 paint 时读取）
 # ---------------------------------------------------------------------------
-# 全界面按钮只允许出现蓝色与中性灰，不允许红 / 绿 / 橙，也不允许原生灰按钮
-# 或白底黑边按钮。四档语义见 build_stylesheet() 的「按钮」段落。
-BTN_PRIMARY = "#2563EB"           # 主操作：实心蓝底 + 白字
-BTN_PRIMARY_HOVER = "#1D4ED8"
-BTN_PRIMARY_PRESS = "#1E40AF"
-BTN_SECONDARY = "#EFF6FF"         # 次操作：浅蓝填充 + 蓝字
-BTN_SECONDARY_HOVER = "#DBEAFE"
-BTN_SECONDARY_PRESS = "#BFDBFE"
-BTN_GHOST_TEXT = "#6B7280"        # 工具：透明幽灵 + 灰字
-BTN_GHOST_HOVER_BG = "#F3F4F6"
-BTN_GHOST_PRESS_BG = "#E5E7EB"
-BTN_DISABLED_BG = "#F3F4F6"       # 禁用底
-BTN_DISABLED_TEXT = "#9CA3AF"     # 禁用字 / 侧边栏未选中
+# set_theme() 会整批重写这些全局名；paint 代码用 ``styles.ACCENT`` 属性访问
+# （调用时求值）因此能跟随换肤。**禁止** ``from ui.styles import ACCENT``。
+ACCENT = ""
+ACCENT_HOVER = ""
+ACCENT_PRESS = ""
+ACCENT_LIGHT = ""          # = accentSoft（历史名保留）
+ACCENT_BORDER = ""
 
-# 按钮图标颜色（随按钮分类，避免蓝底上出现黑图标）
-ICON_ON_PRIMARY = "#FFFFFF"
-ICON_ON_SECONDARY = BTN_PRIMARY
-ICON_ON_GHOST = BTN_GHOST_TEXT
-ICON_ON_DANGER = BTN_PRIMARY
+ROOT_BG = ""
+CARD = ""
+SURFACE2 = ""
+SIDEBAR_BG = ""
+SIDEBAR_HOVER = ""
+SIDEBAR_ACTIVE = ""
+
+TEXT = ""
+TEXT_SECONDARY = ""
+TEXT_MUTED = ""
+BORDER = ""
+BORDER_STRONG = ""
+HOVER_BG = ""
+FIELD_BG = ""
+
+DANGER = ""
+DANGER_HOVER = ""
+DANGER_LIGHT = ""          # = dangerSoft（历史名保留）
+SUCCESS = ""
+RECORD_RED = ""
+WARN = ""
+
+BTN_PRIMARY = ""
+BTN_PRIMARY_HOVER = ""
+BTN_PRIMARY_PRESS = ""
+BTN_SECONDARY = ""
+BTN_SECONDARY_HOVER = ""
+BTN_SECONDARY_PRESS = ""
+BTN_GHOST_TEXT = ""
+BTN_GHOST_HOVER_BG = ""
+BTN_GHOST_PRESS_BG = ""
+BTN_DISABLED_BG = ""
+BTN_DISABLED_TEXT = ""
+BTN_DISABLED_BORDER = ""
+
+ICON_ON_PRIMARY = ""
+ICON_ON_SECONDARY = ""
+ICON_ON_GHOST = ""
+ICON_ON_DANGER = ""
 
 #: 兼容旧调用点的别名（老版本用 GREEN 表示主色）
 GREEN = ACCENT
@@ -69,16 +219,16 @@ GREEN_HOVER = ACCENT_HOVER
 GREEN_PRESS = ACCENT_PRESS
 GREEN_LIGHT = ACCENT_LIGHT
 GREEN_BORDER = ACCENT_BORDER
-SIDEBAR_ICON = BTN_DISABLED_TEXT       # 侧边栏未选中图标 #9CA3AF
-SIDEBAR_ICON_ACTIVE = BTN_PRIMARY      # 侧边栏选中图标 #2563EB
+SIDEBAR_ICON = BTN_DISABLED_TEXT
+SIDEBAR_ICON_ACTIVE = BTN_PRIMARY
 SIDEBAR_TEXT = BTN_DISABLED_TEXT
 BG = ROOT_BG
 
 # ---------------------------------------------------------------------------
-# 尺寸常量
+# 尺寸常量（与主题无关）
 # ---------------------------------------------------------------------------
 RADIUS_WINDOW = 12           # 窗口圆角
-RADIUS_CARD = 10             # 卡片圆角
+RADIUS_CARD = 12             # 卡片圆角（2026-12-19：10→12，弱化「方盒子」呆板感）
 RADIUS_BUTTON = 6            # 按钮圆角
 RADIUS_FIELD = 6             # 输入控件圆角
 SIDEBAR_WIDTH = 64           # 侧边栏宽度
@@ -86,200 +236,306 @@ CARD_SPACING = 14            # 卡片之间的间距
 CONTENT_MARGIN = 16          # 内容区外边距
 
 
+def set_theme(name: str) -> None:
+    """切换当前主题（"light" / "dark"）。
+
+    只改模块级 token，**不碰任何控件**——调用方随后用
+    ``build_stylesheet()`` 一次性整表替换（§11 R5）。
+    """
+    global _current
+    _current = THEME_DARK if name == "dark" else THEME_LIGHT
+    _sync_constants()
+
+
+def current_theme() -> str:
+    """当前生效的主题名（"light" / "dark"）。"""
+    return "dark" if _current is THEME_DARK else "light"
+
+
+def theme_tokens() -> dict[str, str]:
+    """当前主题的 token 表（副本）。"""
+    return dict(_current)
+
+
+def _sync_constants() -> None:
+    """把 token 表刷进模块级常量名（历史调用点兼容层）。"""
+    t = _current
+    g = globals()
+    g["ACCENT"] = t["accent"]
+    g["ACCENT_HOVER"] = t["accentHover"]
+    g["ACCENT_PRESS"] = t["accentPress"]
+    g["ACCENT_LIGHT"] = t["accentSoft"]
+    g["ACCENT_BORDER"] = t["accentBorder"]
+    g["ROOT_BG"] = t["bg"]
+    g["CARD"] = t["surface"]
+    g["SURFACE2"] = t["surface2"]
+    g["SIDEBAR_BG"] = t["sidebarBg"]
+    g["SIDEBAR_HOVER"] = t["sidebarHover"]
+    g["SIDEBAR_ACTIVE"] = t["sidebarActive"]
+    g["TEXT"] = t["text"]
+    g["TEXT_SECONDARY"] = t["textSub"]
+    g["TEXT_MUTED"] = t["textMuted"]
+    g["BORDER"] = t["border"]
+    g["BORDER_STRONG"] = t["borderStrong"]
+    g["HOVER_BG"] = t["hoverBg"]
+    g["FIELD_BG"] = t["surface"]
+    g["DANGER"] = t["danger"]
+    g["DANGER_HOVER"] = t["dangerHover"]
+    g["DANGER_LIGHT"] = t["dangerSoft"]
+    g["SUCCESS"] = t["ok"]
+    g["RECORD_RED"] = t["danger"]
+    g["WARN"] = t["warn"]
+    g["BTN_PRIMARY"] = t["btnPrimary"]
+    g["BTN_PRIMARY_HOVER"] = t["btnPrimaryHover"]
+    g["BTN_PRIMARY_PRESS"] = t["btnPrimaryPress"]
+    g["BTN_SECONDARY"] = t["btnSecondary"]
+    g["BTN_SECONDARY_HOVER"] = t["btnSecondaryHover"]
+    g["BTN_SECONDARY_PRESS"] = t["btnSecondaryPress"]
+    g["BTN_GHOST_TEXT"] = t["btnGhostText"]
+    g["BTN_GHOST_HOVER_BG"] = t["btnGhostHover"]
+    g["BTN_GHOST_PRESS_BG"] = t["btnGhostPress"]
+    g["BTN_DISABLED_BG"] = t["btnDisabledBg"]
+    g["BTN_DISABLED_TEXT"] = t["btnDisabledText"]
+    g["BTN_DISABLED_BORDER"] = t["btnDisabledBorder"]
+    g["ICON_ON_PRIMARY"] = t["onAccent"]
+    g["ICON_ON_SECONDARY"] = t["btnPrimary"]
+    g["ICON_ON_GHOST"] = t["btnGhostText"]
+    g["ICON_ON_DANGER"] = t["danger"]
+    # 兼容别名跟随刷新
+    g["GREEN"] = t["accent"]
+    g["GREEN_HOVER"] = t["accentHover"]
+    g["GREEN_PRESS"] = t["accentPress"]
+    g["GREEN_LIGHT"] = t["accentSoft"]
+    g["GREEN_BORDER"] = t["accentBorder"]
+    g["SIDEBAR_ICON"] = t["btnDisabledText"]
+    g["SIDEBAR_ICON_ACTIVE"] = t["btnPrimary"]
+    g["SIDEBAR_TEXT"] = t["btnDisabledText"]
+    g["BG"] = t["bg"]
+    # 剪辑台轨道块类型色（§8）
+    g["TRACK_MOVE"] = t["trackMove"]
+    g["TRACK_CLICK"] = t["trackClick"]
+    g["TRACK_WHEEL"] = t["trackWheel"]
+    g["TRACK_REPEAT"] = t["trackRepeat"]
+    g["TRACK_KEY"] = t["trackKey"]
+    g["TRACK_COMBO"] = t["trackCombo"]
+
+
 # ---------------------------------------------------------------------------
 # 全局样式表
 # ---------------------------------------------------------------------------
-def build_stylesheet() -> str:
+def build_stylesheet(theme: str | None = None) -> str:
     """生成整个应用的 QSS。
 
+    :param theme: ``"light"`` / ``"dark"`` / ``None``（None = 当前主题）。
+        无参调用保持兼容（main.py 启动自检与历史测试都是无参调用）。
+
     弹窗（QDialog / QMessageBox）的控件与主界面共用同一套规则，
-    所以「步骤编辑」「时间设置」「脚本命名」这些对话框会自动继承
-    现代极简风格，不会退化成原生灰色按钮。
+    所以「步骤编辑」「时间设置」「脚本命名」这些对话框会自动继承，
+    不会退化成原生灰色按钮。
     """
+    if theme is None:
+        t = _current
+    else:
+        t = THEME_DARK if theme == "dark" else THEME_LIGHT
+    return _render_qss(t)
+
+
+def _render_qss(t: dict[str, str]) -> str:
     return f"""
 /* ===================== 基础 ===================== */
 QWidget {{
     font-family: "Microsoft YaHei UI", "Microsoft YaHei", "Segoe UI", "PingFang SC", sans-serif;
     font-size: 13px;
-    color: {TEXT};
+    color: {t['text']};
 }}
 QMainWindow {{
-    background: {ROOT_BG};
+    background: {t['bg']};
 }}
 #RootContainer {{
-    background: {ROOT_BG};
+    background: {t['bg']};
     border: none;
 }}
 
 /* ===================== 侧边栏 ===================== */
 #Sidebar {{
-    background: {SIDEBAR_BG};
-    border-right: 1px solid {BORDER};
+    background: {t['sidebarBg']};
+    border-right: 1px solid {t['border']};
 }}
 #SidebarSection {{
-    color: {TEXT_MUTED};
+    color: {t['textMuted']};
     font-size: 10px;
     background: transparent;
 }}
 
 /* ===================== 内容区与卡片 ===================== */
 #ContentArea {{
-    background: {ROOT_BG};
+    background: {t['bg']};
 }}
 #Card, #ListCard, #StatusCard, #SettingsCard, #ManagerCard, #PreviewCard {{
-    background: {CARD};
-    border: 1px solid {BORDER};
+    background: {t['surface']};
+    border: 1px solid {t['border']};
     border-radius: {RADIUS_CARD}px;
 }}
 #CardTitle {{
     font-size: 15px;
     font-weight: 600;
-    color: {TEXT};
+    color: {t['text']};
     background: transparent;
 }}
 #SectionTitle {{
     font-size: 13px;
     font-weight: 600;
-    color: {TEXT};
+    color: {t['text']};
     background: transparent;
 }}
-/* 小字统一一种范式（2026-12-17）：Hint / Muted 都是 12px + TEXT_SECONDARY。
-   Muted 原来 11px + #A6A6A6，和 Hint 摆在一起深浅不一，用户反馈「小字太浅」。 */
+/* 小字统一一种范式：Hint / Muted 都是 12px + 500 字重 + textSub（DESIGN_LANGUAGE §1.2）
+   2026-12-18：textSub 加深为高对比度（≥4.5:1），小字不再「轻飘飘看不清」 */
 #Hint, #Muted {{
-    color: {TEXT_SECONDARY};
+    color: {t['textSub']};
     font-size: 12px;
+    font-weight: 500;
     background: transparent;
 }}
 #StatusLabel {{
-    color: {TEXT};
+    color: {t['text']};
     font-size: 12px;
     background: transparent;
 }}
 #StatusHint {{
-    color: {TEXT_SECONDARY};
-    font-size: 12px;
+    color: {t['textSub']};
+    font-size: 11px;
+    font-weight: 500;
     background: transparent;
 }}
 #StepProgress {{
-    color: {ACCENT};
-    font-size: 12px;
+    color: {t['accent']};
+    font-size: 11px;
     font-weight: 600;
     background: transparent;
 }}
 #Badge {{
-    background: {ACCENT_LIGHT};
-    color: {ACCENT};
+    background: {t['accentSoft']};
+    color: {t['accent']};
     border-radius: 9px;
     padding: 2px 8px;
     font-size: 11px;
     font-weight: 600;
 }}
 #Divider {{
-    background: {BORDER};
+    background: {t['border']};
     max-height: 1px;
     min-height: 1px;
     border: none;
 }}
 
-/* ===================== 按钮：蓝色单色系 ===================== */
-/* 所有界面（主界面 / 二级界面 / 弹窗 / 提示框）的按钮统一为蓝色单色系，
-   只出现蓝与中性灰，不出现红/绿/橙，也不残留原生灰或白底黑边。
-   四档语义标记（保留在代码里，测试与维护引用）：
-     PrimaryButton   主操作 —— 实心蓝
-     SecondaryButton 次操作 —— 浅蓝填充
+/* ===================== 按钮：六档语义（DESIGN_LANGUAGE §4）===================== */
+/*   PrimaryButton   主操作 —— 实心主色（每屏至多 1 个）
+     SecondaryButton 次操作 —— 浅主色填充
      GhostButton     工具   —— 透明幽灵（ToolButton 为旧别名）
-     DangerButton    危险   —— 蓝边描边，悬停反色 */
+     DangerButton    危险   —— danger 描边 + danger 字，悬停反色
+     QPushButton 默认档 = 次操作（浅主色填充） */
 QPushButton {{
-    background: {BTN_SECONDARY};
-    color: {BTN_PRIMARY};
-    border: none;
+    background: {t['btnSecondary']};
+    color: {t['btnPrimary']};
+    border: 1px solid {t['btnSecondaryBorder']};
     border-radius: {RADIUS_BUTTON}px;
     padding: 6px 14px;
-    min-height: 20px;
+    min-height: 22px;
 }}
 QPushButton:hover {{
-    background: {BTN_SECONDARY_HOVER};
+    background: {t['btnSecondaryHover']};
+    border-color: {t['accent']};
 }}
 QPushButton:pressed {{
-    background: {BTN_SECONDARY_PRESS};
+    background: {t['btnSecondaryPress']};
+    border-color: {t['btnPrimaryPress']};
 }}
 QPushButton:disabled {{
-    background: {BTN_DISABLED_BG};
-    color: {BTN_DISABLED_TEXT};
+    background: {t['btnDisabledBg']};
+    color: {t['btnDisabledText']};
+    border-color: {t['btnDisabledBorder']};
 }}
 
-/* —— 主操作：实心蓝（加粗白字） —— */
+/* —— 主操作：实心主色（白字加粗）+ 同族深一档描边 —— */
 QPushButton#PrimaryButton {{
-    background: {BTN_PRIMARY};
-    color: #FFFFFF;
-    border: none;
+    background: {t['btnPrimary']};
+    color: {t['onAccent']};
+    border: 1px solid {t['btnPrimaryBorder']};
     font-weight: 600;
 }}
 QPushButton#PrimaryButton:hover {{
-    background: {BTN_PRIMARY_HOVER};
+    background: {t['btnPrimaryHover']};
+    border-color: {t['btnPrimaryPress']};
 }}
 QPushButton#PrimaryButton:pressed {{
-    background: {BTN_PRIMARY_PRESS};
+    background: {t['btnPrimaryPress']};
 }}
 QPushButton#PrimaryButton:disabled {{
-    background: {BTN_SECONDARY_PRESS};
-    color: #FFFFFF;
+    background: {t['btnSecondaryPress']};
+    color: {t['onAccent']};
+    border-color: {t['btnDisabledBorder']};
 }}
 
-/* —— 次操作：浅蓝填充 —— */
+/* —— 次操作：浅主色填充 + 浅蓝描边 —— */
 QPushButton#SecondaryButton {{
-    background: {BTN_SECONDARY};
-    color: {BTN_PRIMARY};
-    border: none;
+    background: {t['btnSecondary']};
+    color: {t['btnPrimary']};
+    border: 1px solid {t['btnSecondaryBorder']};
 }}
 QPushButton#SecondaryButton:hover {{
-    background: {BTN_SECONDARY_HOVER};
+    background: {t['btnSecondaryHover']};
+    border-color: {t['accent']};
 }}
 QPushButton#SecondaryButton:pressed {{
-    background: {BTN_SECONDARY_PRESS};
+    background: {t['btnSecondaryPress']};
+    border-color: {t['btnPrimaryPress']};
 }}
 QPushButton#SecondaryButton:disabled {{
-    background: {BTN_DISABLED_BG};
-    color: {BTN_DISABLED_TEXT};
+    background: {t['btnDisabledBg']};
+    color: {t['btnDisabledText']};
+    border-color: {t['btnDisabledBorder']};
 }}
 
-/* —— 工具：透明幽灵 —— */
+/* —— 工具：透明幽灵 + 中性细描边 —— */
 QPushButton#GhostButton, QPushButton#ToolButton {{
     background: transparent;
-    color: {BTN_GHOST_TEXT};
-    border: none;
+    color: {t['btnGhostText']};
+    border: 1px solid {t['btnGhostBorder']};
 }}
 QPushButton#GhostButton:hover, QPushButton#ToolButton:hover {{
-    background: {BTN_GHOST_HOVER_BG};
-    color: {BTN_PRIMARY};
+    background: {t['btnGhostHover']};
+    color: {t['btnPrimary']};
+    border-color: {t['accent']};
 }}
 QPushButton#GhostButton:pressed, QPushButton#ToolButton:pressed {{
-    background: {BTN_GHOST_PRESS_BG};
-    color: {BTN_PRIMARY};
+    background: {t['btnGhostPress']};
+    color: {t['btnPrimary']};
+    border-color: {t['btnPrimaryPress']};
 }}
 QPushButton#GhostButton:disabled, QPushButton#ToolButton:disabled {{
     background: transparent;
-    color: {BTN_DISABLED_TEXT};
+    color: {t['btnDisabledText']};
+    border-color: {t['btnDisabledBorder']};
 }}
 
-/* —— 危险：蓝边描边，悬停/按下反色 —— */
+/* —— 危险：danger 描边 + danger 字，悬停反色（设计语言 §4 危险档） —— */
 QPushButton#DangerButton {{
-    background: #FFFFFF;
-    color: {BTN_PRIMARY};
-    border: 1px solid {BTN_PRIMARY};
+    background: {t['surface']};
+    color: {t['danger']};
+    border: 1px solid {t['danger']};
 }}
 QPushButton#DangerButton:hover {{
-    background: {BTN_PRIMARY};
+    background: {t['danger']};
     color: #FFFFFF;
 }}
 QPushButton#DangerButton:pressed {{
-    background: {BTN_PRIMARY_PRESS};
+    background: {t['dangerHover']};
     color: #FFFFFF;
 }}
 QPushButton#DangerButton:disabled {{
-    background: #FFFFFF;
-    color: {BTN_DISABLED_TEXT};
-    border-color: {BTN_SECONDARY_PRESS};
+    background: {t['surface']};
+    color: {t['btnDisabledText']};
+    border-color: {t['borderStrong']};
 }}
 
 /* —— 录制页顶部动作行：10 个按钮同一行，需要比全局更窄的左右内边距 ——
@@ -292,55 +548,54 @@ QWidget#RecordActionBar QPushButton {{
 
 /* ===================== 输入控件 ===================== */
 QLineEdit, QComboBox, QSpinBox, QDoubleSpinBox {{
-    background: {FIELD_BG};
-    border: 1px solid {BORDER_STRONG};
+    background: {t['surface']};
+    border: 1px solid {t['borderStrong']};
     border-radius: {RADIUS_FIELD}px;
     padding: 5px 9px;
     min-height: 20px;
-    selection-background-color: {ACCENT};
-    selection-color: #FFFFFF;
+    selection-background-color: {t['accent']};
+    selection-color: {t['onAccent']};
 }}
 QLineEdit:hover, QComboBox:hover, QSpinBox:hover, QDoubleSpinBox:hover {{
-    border-color: #C6C6C6;
+    border-color: {t['textMuted']};
 }}
 QLineEdit:focus, QComboBox:focus, QSpinBox:focus, QDoubleSpinBox:focus {{
-    border-color: {ACCENT};
+    border-color: {t['accent']};
 }}
 QLineEdit:disabled, QComboBox:disabled, QSpinBox:disabled, QDoubleSpinBox:disabled {{
-    background: #FAFAFA;
-    color: {TEXT_MUTED};
+    background: {t['fieldDisabled']};
+    color: {t['textMuted']};
 }}
 
-/* 热键框：冲突时整框标红（2026-11-13）。用动态属性而不是内联样式，
+/* 热键框：冲突时整框标红。用动态属性而不是内联样式，
    这样清空/换方案时只要 unpolish/polish 一下就能复位。 */
 QLineEdit[hotkeyConflict="true"] {{
-    border: 1px solid {DANGER};
-    background: {DANGER_LIGHT};
-    color: {DANGER};
+    border: 1px solid {t['danger']};
+    background: {t['dangerSoft']};
+    color: {t['danger']};
 }}
 
-/* 热键框右侧的「清空」小按钮：**常显**（用户要求，别改成悬停才出现），
-   空值时置灰不可点——13 个框都留着位置，但只有真正有键的那几个是深色。 */
+/* 热键框右侧的「清空」小按钮：**常显**（空值时置灰不可点） */
 QToolButton#HotkeyClear {{
     border: none;
     background: transparent;
-    color: {TEXT_MUTED};
+    color: {t['textMuted']};
     font-size: 13px;
     font-weight: 600;
     padding: 0px;
 }}
 QToolButton#HotkeyClear:disabled {{
     background: transparent;
-    color: {BORDER_STRONG};
+    color: {t['borderStrong']};
 }}
 QToolButton#HotkeyClear:hover {{
-    background: {HOVER_BG};
+    background: {t['hoverBg']};
     border-radius: 9px;
-    color: {DANGER};
+    color: {t['danger']};
 }}
 QToolButton#HotkeyClear:pressed {{
-    background: {DANGER_LIGHT};
-    color: {DANGER_HOVER};
+    background: {t['dangerSoft']};
+    color: {t['dangerHover']};
 }}
 QComboBox::drop-down {{
     border: none;
@@ -350,65 +605,61 @@ QComboBox::down-arrow {{
     image: none;
     border-left: 3px solid transparent;
     border-right: 3px solid transparent;
-    border-top: 4px solid {TEXT_SECONDARY};
+    border-top: 4px solid {t['textSub']};
     width: 0px;
     height: 0px;
     margin-right: 6px;
 }}
 QComboBox QAbstractItemView {{
-    background: {CARD};
-    border: 1px solid {BORDER};
-    border-radius: 6px;
+    background: {t['surface']};
+    border: 1px solid {t['border']};
+    border-radius: 8px;
     padding: 4px;
-    selection-background-color: {ACCENT_LIGHT};
-    selection-color: {TEXT};
+    selection-background-color: {t['accentSoft']};
+    selection-color: {t['text']};
     outline: none;
 }}
-/* 步骤编辑器工具栏里的「类型」下拉：要和 28px 高的工具栏按钮齐平，
-   所以比全局 QComboBox 收掉左右内边距；上下沿用按钮的 6px + 20px 行高，
-   两边算出来的总高度都是 34px（20 行高 + 12 内边距 + 2 边框）。
-   （箭头形状沿用全局 QComboBox::down-arrow，全应用一致，不在这里单独改。） */
+/* 步骤编辑器工具栏里的「类型」下拉：要和 28px 高的工具栏按钮齐平 */
 QComboBox#KindFilter {{
     padding: 6px 8px;
     min-height: 20px;
 }}
 
-/* QSpinBox 上下调节按钮：覆盖原生灰色箭头，改成圆角浅灰小按钮 */
+/* QSpinBox 上下调节按钮 */
 QSpinBox, QDoubleSpinBox {{
     /* 给右侧调节按钮留位（全写四值：Qt QSS 对 padding 简写与
        padding-right 单边混用不生效）。带长后缀（如“毫秒”）的窄
-       SpinBox 应改用「数字框 + 独立单位标签」，不要依赖后缀，
-       否则高 DPI 下后缀会被按钮侧挡（参见 time_dialog 的做法） */
+       SpinBox 应改用「数字框 + 独立单位标签」，不要依赖后缀 */
     padding: 5px 26px 5px 9px;
 }}
 QSpinBox::up-button, QDoubleSpinBox::up-button {{
     subcontrol-origin: border;
     subcontrol-position: top right;
     width: 20px;
-    background: #F5F5F6;
-    border-left: 1px solid {BORDER};
-    border-bottom: 1px solid {BORDER};
+    background: {t['surface2']};
+    border-left: 1px solid {t['border']};
+    border-bottom: 1px solid {t['border']};
     border-top-right-radius: 5px;
 }}
 QSpinBox::down-button, QDoubleSpinBox::down-button {{
     subcontrol-origin: border;
     subcontrol-position: bottom right;
     width: 20px;
-    background: #F5F5F6;
-    border-left: 1px solid {BORDER};
+    background: {t['surface2']};
+    border-left: 1px solid {t['border']};
     border-bottom-right-radius: 5px;
 }}
 QSpinBox::up-button:hover, QDoubleSpinBox::up-button:hover,
 QSpinBox::down-button:hover, QDoubleSpinBox::down-button:hover {{
-    background: {HOVER_BG};
+    background: {t['hoverBg']};
 }}
 QSpinBox::up-button:pressed, QDoubleSpinBox::up-button:pressed,
 QSpinBox::down-button:pressed, QDoubleSpinBox::down-button:pressed {{
-    background: #E2E2E4;
+    background: {t['pressBg']};
 }}
 QSpinBox::up-button:disabled, QDoubleSpinBox::up-button:disabled,
 QSpinBox::down-button:disabled, QDoubleSpinBox::down-button:disabled {{
-    background: #FAFAFA;
+    background: {t['fieldDisabled']};
 }}
 /* 用 CSS 三角形替换原生箭头图标 */
 QSpinBox::up-arrow, QDoubleSpinBox::up-arrow {{
@@ -417,7 +668,7 @@ QSpinBox::up-arrow, QDoubleSpinBox::up-arrow {{
     height: 0px;
     border-left: 3px solid transparent;
     border-right: 3px solid transparent;
-    border-bottom: 5px solid {TEXT_SECONDARY};
+    border-bottom: 5px solid {t['textSub']};
 }}
 QSpinBox::down-arrow, QDoubleSpinBox::down-arrow {{
     image: none;
@@ -425,56 +676,53 @@ QSpinBox::down-arrow, QDoubleSpinBox::down-arrow {{
     height: 0px;
     border-left: 3px solid transparent;
     border-right: 3px solid transparent;
-    border-top: 5px solid {TEXT_SECONDARY};
+    border-top: 5px solid {t['textSub']};
 }}
 QSpinBox::up-arrow:hover, QDoubleSpinBox::up-arrow:hover {{
-    border-bottom-color: {TEXT};
+    border-bottom-color: {t['text']};
 }}
 QSpinBox::down-arrow:hover, QDoubleSpinBox::down-arrow:hover {{
-    border-top-color: {TEXT};
+    border-top-color: {t['text']};
 }}
 QSpinBox::up-arrow:disabled, QDoubleSpinBox::up-arrow:disabled,
 QSpinBox::up-arrow:off, QDoubleSpinBox::up-arrow:off {{
-    border-bottom-color: #C9C9C9;
+    border-bottom-color: {t['borderStrong']};
 }}
 QSpinBox::down-arrow:disabled, QDoubleSpinBox::down-arrow:disabled,
 QSpinBox::down-arrow:off, QDoubleSpinBox::down-arrow:off {{
-    border-top-color: #C9C9C9;
+    border-top-color: {t['borderStrong']};
 }}
 
 /* ===================== NumberField（自绘数字框） ===================== */
-/* QSpinBox 的编辑区几何不吃 QSS padding，高 DPI 下数值会被按钮侧挡；
-   需要「数字框 + 上下按钮」的地方统一改用 ui.spin_box.NumberField，
-   布局由 QHBoxLayout 明确分配，任何 DPI/字体下都不会互相遮挡 */
 QWidget#NumberField {{
-    background: {FIELD_BG};
-    border: 1px solid {BORDER_STRONG};
+    background: {t['surface']};
+    border: 1px solid {t['borderStrong']};
     border-radius: {RADIUS_FIELD}px;
 }}
 QWidget#NumberField:hover {{
-    border-color: #C6C6C6;
+    border-color: {t['textMuted']};
 }}
 QWidget#NumberField[focused="true"] {{
-    border-color: {ACCENT};
+    border-color: {t['accent']};
 }}
 QWidget#NumberField:disabled {{
-    background: #FAFAFA;
+    background: {t['fieldDisabled']};
 }}
 QLineEdit#NumberFieldEdit {{
     border: none;
     background: transparent;
     padding: 4px 0px;
     min-height: 20px;
-    selection-background-color: {ACCENT};
-    selection-color: #FFFFFF;
+    selection-background-color: {t['accent']};
+    selection-color: {t['onAccent']};
 }}
 QLineEdit#NumberFieldEdit:disabled {{
-    color: {TEXT_MUTED};
+    color: {t['textMuted']};
 }}
 QToolButton#NumberFieldUp, QToolButton#NumberFieldDown {{
     border: none;
     background: transparent;
-    color: {TEXT_SECONDARY};
+    color: {t['textSub']};
     font-size: 8px;
     padding: 0px;
     min-width: 18px;
@@ -484,67 +732,65 @@ QToolButton#NumberFieldUp, QToolButton#NumberFieldDown {{
     border-radius: 3px;
 }}
 QToolButton#NumberFieldUp:hover, QToolButton#NumberFieldDown:hover {{
-    background: {HOVER_BG};
-    color: {TEXT};
+    background: {t['hoverBg']};
+    color: {t['text']};
 }}
 QToolButton#NumberFieldUp:pressed, QToolButton#NumberFieldDown:pressed {{
-    background: #E2E2E4;
+    background: {t['pressBg']};
 }}
 QToolButton#NumberFieldUp:disabled, QToolButton#NumberFieldDown:disabled {{
-    color: #C9C9C9;
+    color: {t['borderStrong']};
 }}
-/* 开关类控件（复选框 / 单选框）统一同一套方形指示器（2026-12-17）。
-   原来单选框是 15px 圆形 + 选中 4px 粗环，跟同一行里的方形复选框放在一起
-   像两套控件（用户反馈「跟其他的范式不一样」）。现在两者尺寸、圆角、配色
-   完全一致，单选题的性质由 QButtonGroup 保证，不靠外形区分。 */
+/* 开关类控件（复选框 / 单选框）统一同一套方形指示器；
+   两者的尺寸、圆角、配色完全一致，单选性质由 QButtonGroup 保证。 */
 QCheckBox, QRadioButton {{
     background: transparent;
     spacing: 7px;
-    color: {TEXT};
+    color: {t['text']};
 }}
 QCheckBox::indicator, QRadioButton::indicator {{
     width: 15px;
     height: 15px;
-    border: 1px solid {BORDER_STRONG};
+    border: 1px solid {t['borderStrong']};
     border-radius: 4px;
-    background: {CARD};
+    background: {t['surface']};
 }}
 QCheckBox::indicator:hover, QRadioButton::indicator:hover {{
-    border-color: {ACCENT};
+    border-color: {t['accent']};
 }}
 QCheckBox::indicator:checked, QRadioButton::indicator:checked {{
-    background: {ACCENT};
-    border-color: {ACCENT};
+    background: {t['accent']};
+    border-color: {t['accent']};
 }}
 QCheckBox::indicator:disabled, QRadioButton::indicator:disabled {{
-    background: #F2F2F2;
-    border-color: {BORDER};
+    background: {t['surface2']};
+    border-color: {t['border']};
 }}
 
 /* ===================== 列表 / 表格 ===================== */
 QTableWidget#EventTable, QTableWidget#ScriptTable, QTableWidget#PreviewTable {{
-    background: {CARD};
+    background: {t['surface']};
     border: none;
-    gridline-color: {BORDER};
+    gridline-color: {t['border']};
     outline: none;
-    selection-background-color: {ACCENT_LIGHT};
+    selection-background-color: {t['accentSoft']};
 }}
 QTableWidget#EventTable::item, QTableWidget#ScriptTable::item,
 QTableWidget#PreviewTable::item {{
     padding: 4px 6px;
-    border-bottom: 1px solid {BORDER};
-    color: {TEXT};
+    border-bottom: 1px solid {t['border']};
+    color: {t['text']};
 }}
 QTableWidget#EventTable::item:selected, QTableWidget#ScriptTable::item:selected,
 QTableWidget#PreviewTable::item:selected {{
-    background: {ACCENT_LIGHT};
-    color: {TEXT};
+    background: {t['accentSoft']};
+    color: {t['text']};
 }}
 QHeaderView::section {{
-    background: #FCFCFD;
-    color: {TEXT_SECONDARY};
+    background: {t['headerBg']};
+    color: {t['textSub']};
     border: none;
-    border-bottom: 1px solid {BORDER};
+    border-bottom: 1px solid {t['border']};
     padding: 7px 6px;
     font-size: 12px;
     font-weight: 500;
@@ -553,7 +799,7 @@ QHeaderView::section:last {{
     border-right: none;
 }}
 QTableCornerButton::section {{
-    background: #FCFCFD;
+    background: {t['headerBg']};
     border: none;
 }}
 QScrollBar:vertical {{
@@ -562,12 +808,12 @@ QScrollBar:vertical {{
     margin: 2px;
 }}
 QScrollBar::handle:vertical {{
-    background: #D6D6D8;
+    background: {t['scrollHandle']};
     border-radius: 4px;
     min-height: 28px;
 }}
 QScrollBar::handle:vertical:hover {{
-    background: #BFBFC2;
+    background: {t['scrollHandleHover']};
 }}
 QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical,
 QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical {{
@@ -580,7 +826,7 @@ QScrollBar:horizontal {{
     margin: 2px;
 }}
 QScrollBar::handle:horizontal {{
-    background: #D6D6D8;
+    background: {t['scrollHandle']};
     border-radius: 4px;
     min-width: 28px;
 }}
@@ -595,25 +841,25 @@ QAbstractScrollArea::corner {{
 
 /* ===================== 其它 ===================== */
 QGroupBox {{
-    border: 1px solid {BORDER};
+    border: 1px solid {t['border']};
     border-radius: {RADIUS_CARD}px;
     margin-top: 16px;
     padding: 12px 14px 10px 14px;
-    background: {CARD};
+    background: {t['surface']};
     font-weight: 600;
 }}
 QGroupBox::title {{
     subcontrol-origin: margin;
     left: 12px;
     padding: 0 5px;
-    color: {TEXT};
+    color: {t['text']};
 }}
 QToolTip {{
-    background: #2B2B2B;
-    color: #FFFFFF;
-    border: none;
-    border-radius: 4px;
-    padding: 5px 8px;
+    background: {t['tooltipBg']};
+    color: {t['tooltipText']};
+    border: 1px solid {t['tooltipBorder']};
+    border-radius: 6px;
+    padding: 6px 10px;
     font-size: 12px;
 }}
 QScrollArea {{
@@ -624,70 +870,69 @@ QScrollArea > QWidget > QWidget {{
     background: transparent;
 }}
 QMenu {{
-    background: {CARD};
-    border: 1px solid {BORDER};
-    border-radius: 8px;
-    padding: 5px;
+    background: {t['surface']};
+    border: 1px solid {t['border']};
+    border-radius: 10px;
+    padding: 6px;
 }}
 QMenu::item {{
-    padding: 6px 22px 6px 14px;
-    border-radius: 5px;
-    color: {TEXT};
+    padding: 7px 22px 7px 14px;
+    border-radius: 6px;
+    color: {t['text']};
 }}
 QMenu::item:selected {{
-    background: {ACCENT_LIGHT};
-    color: {TEXT};
+    background: {t['accentSoft']};
+    color: {t['text']};
 }}
 QMenu::item:disabled {{
-    color: {TEXT_MUTED};
+    color: {t['textMuted']};
 }}
 QMenu::separator {{
     height: 1px;
-    background: {BORDER};
+    background: {t['border']};
     margin: 4px 8px;
 }}
 QDialog {{
-    background: {CARD};
+    background: {t['surface']};
 }}
 #DialogCard {{
-    background: {CARD};
-    border: 1px solid {BORDER};
+    background: {t['surface']};
+    border: 1px solid {t['border']};
     border-radius: {RADIUS_CARD}px;
 }}
 
 /* ===================== 对话框（步骤编辑 / 时间 / 命名） ===================== */
-/* 这些弹窗的控件与主界面共用上面同一套 QSS，这里只补弹窗特有的间距与标题 */
 QLabel#DialogHeading {{
-    color: {TEXT};
+    color: {t['text']};
     font-size: 15px;
     font-weight: 600;
 }}
 QLabel#DialogPreview {{
-    color: {ACCENT};
-    background: {ACCENT_LIGHT};
-    border: 1px solid {ACCENT_BORDER};
+    color: {t['accent']};
+    background: {t['accentSoft']};
+    border: 1px solid {t['accentBorder']};
     border-radius: 6px;
     padding: 7px 10px;
 }}
 QLabel#DialogWarn {{
-    color: {DANGER};
-    background: {DANGER_LIGHT};
-    border: 1px solid {DANGER};
+    color: {t['danger']};
+    background: {t['dangerSoft']};
+    border: 1px solid {t['danger']};
     border-radius: 6px;
     padding: 7px 10px;
 }}
 QDialog QGroupBox {{
-    border: 1px solid {BORDER};
-    border-radius: 8px;
+    border: 1px solid {t['border']};
+    border-radius: 10px;
     margin-top: 9px;
     padding: 10px 10px 8px 10px;
-    background: {CARD};
+    background: {t['surface']};
 }}
 QDialog QGroupBox::title {{
     subcontrol-origin: margin;
     left: 10px;
     padding: 0 4px;
-    color: {TEXT_SECONDARY};
+    color: {t['textSub']};
 }}
 /* 弹窗底部按钮：至少要有一定宽度，避免「确定/取消」挤成一小块 */
 QDialogButtonBox {{
@@ -699,24 +944,157 @@ QDialogButtonBox QPushButton {{
     padding: 6px 18px;
 }}
 QDialog QLabel#Hint, QDialog QLabel#Muted {{
-    color: {TEXT_SECONDARY};
+    color: {t['textSub']};
 }}
 QMessageBox {{
-    background: {CARD};
+    background: {t['surface']};
 }}
 QMessageBox QLabel {{
-    color: {TEXT};
+    color: {t['text']};
 }}
 QMessageBox QPushButton {{
     min-width: 76px;
     min-height: 26px;
     padding: 6px 18px;
 }}
+
+/* ===================== 应用外壳（DESIGN_LANGUAGE §2）===================== */
+#TopBar {{
+    background: {t['surface']};
+    border-bottom: 1px solid {t['border']};
+}}
+#BrandMark {{
+    background: qlineargradient(x1:0, y1:0, x2:1, y2:1,
+                                stop:0 {t['accent']}, stop:1 {t['accentPress']});
+    color: #FFFFFF;
+    border-radius: 8px;
+    font-weight: 700;
+    font-size: 13px;
+}}
+#BrandName {{
+    font-size: 15px;
+    font-weight: 700;
+    color: {t['text']};
+    background: transparent;
+}}
+#TopBarSep {{
+    background: {t['border']};
+    border: none;
+}}
+QComboBox#ScriptChip {{
+    background: {t['surface2']};
+    border: 1px solid {t['border']};
+    border-radius: 999px;
+    padding: 4px 24px 4px 12px;
+    min-height: 20px;
+    color: {t['text']};
+}}
+QComboBox#ScriptChip:hover {{
+    border-color: {t['accent']};
+}}
+QComboBox#ScriptChip:disabled {{
+    color: {t['textMuted']};
+}}
+#TabBar {{
+    background: {t['bg']};
+    border-bottom: 1px solid {t['border']};
+}}
+QPushButton#TabButton {{
+    background: transparent;
+    border: none;
+    border-bottom: 2px solid transparent;
+    border-radius: 0px;
+    padding: 8px 16px;
+    color: {t['textSub']};
+    font-size: 13px;
+    font-weight: 500;
+}}
+QPushButton#TabButton:hover {{
+    color: {t['text']};
+    border-bottom: 2px solid {t['borderStrong']};
+}}
+QPushButton#TabButton:checked:hover {{
+    border-bottom: 2px solid {t['accent']};
+}}
+QPushButton#TabButton:checked {{
+    color: {t['accent']};
+    border-bottom: 2px solid {t['accent']};
+    font-weight: 600;
+}}
+#MorePanel {{
+    background: {t['surface']};
+    border: 1px solid {t['border']};
+    border-radius: 12px;
+}}
+#MorePanelTitle {{
+    color: {t['textMuted']};
+    font-size: 11px;
+    padding: 4px 10px 2px 10px;
+    background: transparent;
+}}
+#MenuSep {{
+    background: {t['border']};
+    border: none;
+    margin: 3px 8px;
+}}
+
+/* ===================== 主舞台（§9）=====================
+   自上而下微微沉入 stageGlow 的渐变：平涂白卡 → 有「聚光落在台上」的感觉 */
+#Stage {{
+    background: qlineargradient(x1:0, y1:0, x2:0, y2:1,
+                                stop:0 {t['surface']}, stop:1 {t['stageGlow']});
+    border: 1px solid {t['border']};
+    border-radius: 14px;
+}}
+#StageSub, #StageHint {{
+    color: {t['textSub']};
+    font-size: 12px;
+    background: transparent;
+}}
+#StageKey {{
+    color: {t['textSub']};
+    font-size: 11px;
+    background: transparent;
+}}
+#StageTimer {{
+    color: {t['text']};
+    font-family: "Consolas", "Cascadia Mono", monospace;
+    font-size: 30px;
+    font-weight: 700;
+    background: transparent;
+}}
+#RecBadge {{
+    color: {t['danger']};
+    font-size: 12px;
+    font-weight: 600;
+    background: transparent;
+}}
+
+/* ===================== 剪辑台详情卡（§8.6）===================== */
+#DetailCard {{
+    background: {t['surface2']};
+    border-radius: 12px;
+}}
+#DetailText {{
+    color: {t['text']};
+    font-size: 13px;
+    background: transparent;
+}}
+
+/* ===================== 状态行 chips（§2 / §6）=====================
+   2026-12-18：状态行 36px 一条线，字体降到 11px 并收紧内边距，避免被截断 */
+QLabel#StatusChip {{
+    background: {t['surface2']};
+    color: {t['textSub']};
+    border-radius: 999px;
+    padding: 1px 8px;
+    font-size: 11px;
+}}
 """
 
 
 def apply_to_dialog(dialog) -> None:
-    """给对话框显式套一次全局样式表。
+    """给对话框显式套一次**当前主题**的全局样式表。
 
     Qt 在 Windows 上不保证 ``QDialog`` 一定继承应用级样式
     （尤其是用 ``QDialog(parent)`` 创建、又自行设置过 palette 的情况），
@@ -727,3 +1105,30 @@ def apply_to_dialog(dialog) -> None:
         dialog.setStyleSheet(build_stylesheet())
     except Exception:  # pragma: no cover - 样式失败不应影响功能
         pass
+
+
+# ---------------------------------------------------------------------------
+# 主题解析（system → light/dark）
+# ---------------------------------------------------------------------------
+def resolve_theme(mode: str) -> str:
+    """把配置里的 ``system`` / ``light`` / ``dark`` 解析成实际主题名。
+
+    ``system`` 读取 Windows「深色应用模式」注册表；读不到或非 Windows
+    时回落浅色。切换系统主题不会实时跟随（仅启动时解析一次，
+    见 DESIGN_LANGUAGE §10）。
+    """
+    mode = (mode or "system").strip().lower()
+    if mode in ("light", "dark"):
+        return mode
+    if mode == "system":
+        try:
+            from utils.win_utils import windows_prefers_dark
+
+            return "dark" if windows_prefers_dark() else "light"
+        except Exception:  # pragma: no cover - 注册表读取失败按浅色
+            return "light"
+    return "light"
+
+
+# 模块导入时用浅色初始化全部常量（main.py 启动早期会按配置再 set_theme）
+_sync_constants()

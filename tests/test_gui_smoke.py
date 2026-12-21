@@ -201,16 +201,17 @@ class TestWindowAppearance:
         second.close()
         _pump(qapp, 40)
 
-    def test_sidebar_width_and_buttons(self, window):
-        from ui.sidebar import SIDEBAR_WIDTH
-
-        assert SIDEBAR_WIDTH == 64
-        assert window.sidebar.width() == 64
-        # 导航项：录制与步骤编辑 / 脚本库 / 设置 / 关于（「回放」入口已按需求移除）
+    def test_app_shell_topbar_and_tabs(self, window):
+        """新外壳（DESIGN_LANGUAGE §2）：52px 顶栏 + 40px Tab 行，不再有侧边栏。"""
+        assert window.top_bar.height() == 52
+        assert window.tab_bar.height() == 40
+        assert list(window.tab_bar._buttons.keys()) == [
+            "library", "record", "keymap", "quick"]
+        # 顶栏右侧三枚图标钮（主题 / 「···」 / 设置）
         assert all(btn is not None for btn in (
-            window.sidebar.btn_record, window.sidebar.btn_library,
-            window.sidebar.btn_settings, window.sidebar.btn_about))
-        assert not hasattr(window.sidebar, "btn_play"), "「回放」导航项应已删除"
+            window.top_bar.btn_theme, window.top_bar.btn_more,
+            window.top_bar.btn_settings))
+        assert not hasattr(window, "sidebar"), "侧边栏已被 Tab 导航取代"
 
     def test_modern_palette_in_stylesheet(self, window):
         """新的浅色极简配色必须出现在样式表里，且不再使用老版微信绿。"""
@@ -218,27 +219,55 @@ class TestWindowAppearance:
         for color in (styles.ACCENT, styles.ROOT_BG, styles.CARD, styles.SIDEBAR_BG,
                       styles.TEXT, styles.TEXT_SECONDARY, styles.BORDER):
             assert color.lower() in qss, f"样式表缺少配色 {color}"
-        assert styles.ACCENT == "#4A6CF7"
-        assert styles.ROOT_BG in ("#F7F7F8", "#F9F9F9")
+        # 2026-12-17 设计语言（DESIGN_LANGUAGE.md §1.1）浅色 token
+        assert styles.ACCENT == "#2B5CE6"
+        assert styles.ROOT_BG == "#F6F7F9"
         assert styles.CARD == "#FFFFFF"
-        assert styles.TEXT == "#1A1A1A"
+        assert styles.TEXT == "#17181C"
         assert "#07c160" not in qss, "老版微信绿不应再出现"
         assert "border-radius: 6px" in qss, "按钮应为 6px 圆角"
 
+    def test_dual_theme_tokens(self, window):
+        """双主题（设计语言第 1 期）：dark 与 light 的 QSS、模块常量同步刷新。"""
+        light_qss = styles.build_stylesheet("light").lower()
+        dark_qss = styles.build_stylesheet("dark").lower()
+        # 浅色基调
+        assert "#17181c" in light_qss and "#2b5ce6" in light_qss
+        # 深色基调（§1.1 暗色列）
+        assert "#0f1216" in dark_qss and "#171b21" in dark_qss and "#5b8def" in dark_qss
+        assert "#e8ebef" in dark_qss, "深色主文字应提亮"
+        assert light_qss != dark_qss, "两套主题的 QSS 必须不同"
+        # set_theme 同步模块常量（自绘控件 paint 时按属性读取才能跟随换肤）
+        try:
+            styles.set_theme("dark")
+            assert styles.ACCENT == "#5B8DEF"
+            assert styles.TEXT == "#E8EBEF"
+            assert styles.current_theme() == "dark"
+            assert "#0f1216" in styles.build_stylesheet().lower()
+            # 主题解析：非法值回落浅色；显式值直接返回
+            assert styles.resolve_theme("dark") == "dark"
+            assert styles.resolve_theme("light") == "light"
+            assert styles.resolve_theme("junk") == "light"
+        finally:
+            styles.set_theme("light")
+        assert styles.ACCENT == "#2B5CE6"
+        assert styles.current_theme() == "light"
+
     def test_recording_pulse_indicator(self, window):
-        window.sidebar.set_recording(True)
-        assert window.sidebar.btn_record._anim.state() != 0, "录制时应启动脉冲动画"
-        window.sidebar.set_recording(False)
-        assert window.sidebar.btn_record._pulse == 0.0
+        """录制呼吸点（§11 R1 唯一常驻动画）挂在主舞台录制态。"""
+        window.stage.set_state("recording")
+        assert window.stage.pulse_running, "录制时应启动呼吸动画"
+        window.stage.set_state("idle")
+        assert not window.stage.pulse_running
 
     def test_page_switching(self, window):
-        window.sidebar.library_clicked.emit()
+        window.tab_bar.library_clicked.emit()
         assert window.pages.currentIndex() == PAGE_LIBRARY
-        window.sidebar.settings_clicked.emit()
+        window.top_bar.settings_clicked.emit()
         assert window.pages.currentIndex() == PAGE_SETTINGS
-        window.sidebar.about_clicked.emit()
+        window.more_panel.btn_about.click()
         assert window.pages.currentIndex() == PAGE_ABOUT
-        window.sidebar.record_clicked.emit()
+        window.tab_bar.record_clicked.emit()
         assert window.pages.currentIndex() == PAGE_RECORD
 
 
@@ -259,8 +288,8 @@ class TestRecordingFlow:
         assert window.state is State.RECORDING
         assert window.btn_stop_record.isEnabled()
         assert window.btn_start_record.isEnabled() is False
-        assert window.sidebar.btn_record._anim.state() != 0   # 红色脉冲动画已启动
-        assert window.event_list.table.rowCount() == 0        # 开始录制时清空旧列表
+        assert window.stage.pulse_running                     # 录制呼吸动画已启动
+        assert window.event_list.row_count == 0               # 开始录制时清空旧列表
 
         # 模拟监听线程回调 → 通过 Qt 信号排队到主线程
         for event in _sample_events():
@@ -269,14 +298,14 @@ class TestRecordingFlow:
 
         expected_steps = len(ep.build_steps(_sample_events()))
         assert len(window.event_list.events) == 8
-        assert window.event_list.table.rowCount() == expected_steps
+        assert window.event_list.row_count == expected_steps
 
         window.stop_recording()
         _pump(qapp, 150)
         assert window.state is State.IDLE
         assert window.stop_button_disabled()
         assert window.btn_start_play.isEnabled()
-        assert window.sidebar.btn_record._pulse == 0.0
+        assert not window.stage.pulse_running
         assert len(window.event_list.events) == 8
         assert len(window.player.steps) == expected_steps
         assert len(window._script_steps) == expected_steps
@@ -295,27 +324,30 @@ class TestRecordingFlow:
         steps = ep.build_steps(events)
         window.event_list.set_steps(steps)
         _pump(qapp, 60)
-        table = window.event_list.table
-        # 列顺序：复选框 / 序号 / 类型 / 内容 / 时间
-        assert table.item(0, 1).text() == "1"
-        assert table.item(0, 2).text() == "鼠标移动"
-        assert table.item(0, 3).text().startswith("移动到 (200, 200)")
-        assert table.item(1, 2).text() == "鼠标点击"
-        assert table.item(1, 3).text().startswith("左键单击")
-        # 步骤顺序：移动 / 点击 / 滚轮 / 键盘按下 / 键盘释放
-        assert table.item(2, 2).text() == "鼠标滚轮"
-        assert table.item(3, 2).text() == "键盘按键"
-        assert table.item(0, 4).text().endswith("s")
+        editor = window.event_list
+        # 步骤以轨道块呈现；类型 / 内容 / 时间由 steps 与格式化函数提供
+        assert editor.steps[0].kind_label == "鼠标移动"
+        assert editor.describe_step(editor.steps[0]).startswith("移动到 (200, 200)")
+        assert editor.steps[1].kind_label == "鼠标点击"
+        assert editor.describe_step(editor.steps[1]).startswith("左键单击")
+        # 步骤顺序：移动 / 点击 / 滚轮 / 键盘按下并释放
+        assert editor.steps[2].kind_label == "鼠标滚轮"
+        assert editor.steps[3].kind_label == "键盘按键"
+        # 时间统一显示「分:秒 → 分:秒」
+        assert "→" in editor.step_time_text(0)
+        assert editor.step_time_text(0).split("→")[0].strip().count(":") == 1
 
     def test_step_list_merges_moves(self, window, qapp):
         events = _sample_events()
         steps = ep.build_steps(events)
         window.event_list.set_steps(steps)
         _pump(qapp, 60)
-        table = window.event_list.table
-        assert table.rowCount() == len(steps)
-        assert "合并" in table.item(0, 3).text()   # 连续移动被合并，描述里注明帧数
-        assert window.event_list.table.columnWidth(4) >= 120
+        editor = window.event_list
+        assert editor.row_count == len(steps)
+        assert "合并" in editor.describe_step(editor.steps[0])   # 连续移动被合并，注明帧数
+        # 步骤列表：每一步都有一行（勾选 / 序号 / 类型 / 内容 / 时间）
+        assert editor.table.rowCount() == len(steps)
+        assert editor.table.item(0, 3).text()
 
     def test_jitter_filter_applied_from_config(self, window, qapp):
         """开始录制时会把配置里的抖动阈值下发给录制器。"""
@@ -378,7 +410,7 @@ class TestRecordingFlow:
         window.clear_events()
         _pump(qapp, 60)
         assert window.event_list.events == []
-        assert window.event_list.table.rowCount() == 0
+        assert window.event_list.row_count == 0
         assert window.player.step_total == 0
         assert window.btn_start_play.isEnabled() is False
 
@@ -453,9 +485,9 @@ class TestRecordingPause:
 
     def test_pulse_stops_while_paused(self, window, qapp, monkeypatch):
         self._start(window, monkeypatch)
-        assert window.sidebar.btn_record._anim.state() != 0
+        assert window.stage.pulse_running
         window.toggle_recording_pause()
-        assert window.sidebar.btn_record._pulse == 0.0
+        assert not window.stage.pulse_running
         window.stop_recording()
         _pump(qapp, 80)
 
@@ -546,7 +578,7 @@ class TestStepMode:
         events = self._prepare(window, qapp)
         assert window.player.step_total == len(ep.build_steps(events))
         assert len(window._script_steps) == len(ep.build_steps(events))
-        assert window.event_list.table.rowCount() == window.player.step_total
+        assert window.event_list.row_count == window.player.step_total
 
     def test_page_down_steps_forward(self, window, qapp):
         self._prepare(window, qapp)
@@ -664,6 +696,9 @@ class TestStepEditor:
 
         self._prepare(window, qapp)
         window.event_list.set_checked([1])
+        assert window.event_list.checked_indices() == [1]
+        assert window.event_list.is_checked(1) is True
+        assert window.event_list.is_checked(0) is False
         item = window.event_list.table.item(1, 0)
         assert item is not None and bool(item.data(ROLE_CHECKED)) is True
         item0 = window.event_list.table.item(0, 0)
@@ -676,7 +711,7 @@ class TestStepEditor:
         window._on_edit_action("delete")
         _pump(qapp, 60)
         assert len(window._script_steps) == before - 2
-        assert window.event_list.table.rowCount() == before - 2
+        assert window.event_list.row_count == before - 2
         assert "已删除 2 个步骤" in window.message_label.text()
         # 时间戳重排后仍然单调不减
         times = [int(e["t"]) for e in window._script_events]
@@ -742,29 +777,32 @@ class TestStepEditor:
         times = [int(e["t"]) for e in window._script_events]
         assert times == sorted(times)
 
-    def test_insert_step_via_window(self, window, qapp, monkeypatch):
-        """主窗口的插入入口：用假对话框替换真弹窗，验证整条链路。"""
+    def test_insert_step_of_kind_via_studio_tree(self, window, qapp, monkeypatch):
+        """二级窗口树形栏双击类型 → 插入该类型的新步骤（编辑弹窗用假对象）。"""
         self._prepare(window, qapp)
         before = len(window._script_steps)
 
-        class _FakeDialog:
-            Accepted = 1
+        class _Edit:
+            x, y = 11, 22
+            button = "left"
+            click_count = 1
+            key = "a"
+            vk = 65
+            modifiers: list = []
+            dx = dy = 0
+            explicit_hold_ms = 0
+            infinite_repeat = False
+            repeat_interval_ms = 50
+            start_x = start_y = 0
+            duration_ms = 0
 
-            def __init__(self, *a, **k):
-                self._events, self._desc = ep.make_step_events("click", x=11, y=22)
-
-            def exec(self):
-                return 1
-
-            def result_step(self):
-                return self._events, self._desc
-
-        monkeypatch.setattr("ui.main_window.InsertStepDialog", _FakeDialog)
-        window.insert_step_at(0)
+        monkeypatch.setattr("ui.main_window.edit_step_dialog",
+                            lambda step, parent: _Edit())
+        window.insert_step_of_kind("click")
         _pump(qapp, 60)
         assert len(window._script_steps) == before + 1
-        assert window._script_steps[0].kind == "click"
-        assert "已在第 1 步插入" in window.message_label.text()
+        assert window._script_steps[-1].kind == "click"
+        assert "插入新步骤" in window.message_label.text()
 
     def test_step_dialog_builds_click_events(self, window, qapp):
         """插入对话框的点选/输入应能生成正确的事件。"""
@@ -1262,8 +1300,8 @@ class TestStepTimeEditingGUI:
         assert starts[2] == 6000
         assert window._unsaved is True
         assert "时间已改为" in window.message_label.text()
-        # 列表时间列同步刷新
-        assert "5.000s" in window.event_list.table.item(1, 4).text()
+        # 剪辑台时间文本同步刷新
+        assert "00:05" in window.event_list.step_time_text(1)
 
     def test_edit_step_duration_via_dialog(self, window, qapp, monkeypatch):
         """第九阶段：弹窗改持续时长 —— 内部事件等比缩放，后续整体平移。"""
@@ -1278,8 +1316,8 @@ class TestStepTimeEditingGUI:
         assert step.t_end == 4000, "结束 = 起始 + 新时长"
         assert window._unsaved is True
         assert "持续" in window.message_label.text()
-        # 时间列同步刷新（按住区间显示 起始 → 结束）
-        assert "4.000s" in window.event_list.table.item(2, 4).text()
+        # 剪辑台时间文本同步刷新（按住区间显示 起始 → 结束）
+        assert "00:04" in window.event_list.step_time_text(2)
 
     def test_edit_step_duration_shifts_following(self, window, qapp, monkeypatch):
         """改中间步骤的时长：后续步骤按差值整体平移。"""
@@ -2079,9 +2117,9 @@ class TestMergedStepDisplay:
             ep.make_key_event(60, "release", "vk:86", 86),
             ep.make_key_event(75, "release", "vk:17", 17),
         ])
-        table = window.event_list.table
-        assert table.item(0, 2).text() == "组合键"
-        assert "组合键 Ctrl+V" in table.item(0, 3).text()
+        editor = window.event_list
+        assert editor.steps[0].kind_label == "组合键"
+        assert "组合键 Ctrl+V" in editor.describe_step(editor.steps[0])
 
     def test_double_click_row_shows_type_and_desc(self, window, qapp):
         _load_into_window(window, [
@@ -2090,9 +2128,9 @@ class TestMergedStepDisplay:
             ep.make_click_event(120, "press", "left", 10, 20),
             ep.make_click_event(160, "release", "left", 10, 20),
         ])
-        table = window.event_list.table
-        assert table.item(0, 2).text() == "鼠标连击"
-        desc = table.item(0, 3).text()
+        editor = window.event_list
+        assert editor.steps[0].kind_label == "鼠标连击"
+        desc = editor.describe_step(editor.steps[0])
         assert "鼠标双击 (10, 20)" in desc
         assert "2 连击" in desc
 
@@ -2120,13 +2158,13 @@ class TestMultiClickUnlimitedGUI:
 
     def test_display_wording(self, window, qapp):
         _load_into_window(window, self._clicks(6))
-        table = window.event_list.table
-        assert table.item(0, 2).text() == "鼠标连击"
-        desc = table.item(0, 3).text()
+        editor = window.event_list
+        assert editor.steps[0].kind_label == "鼠标连击"
+        desc = editor.describe_step(editor.steps[0])
         assert "鼠标连击6次 (100, 200)" in desc
         assert "6 连击" in desc
-        # 时间列对多连击用 (N击) 缩短显示
-        assert "(6击)" in table.item(0, 4).text()
+        # 时间文本对多连击用 (N击) 缩短显示
+        assert "(6击)" in editor.step_time_text(0)
 
     def test_mode2_fires_all_clicks_quickly(self, window, qapp):
         """一次热键要发完 N 次点击，总耗时远小于 N × 按压间隔。"""
@@ -2708,8 +2746,9 @@ class TestScreenPicker:
 
 
 class TestUnifiedButtons:
-    """第十阶段：按钮统一为蓝色单色系 —— 主操作实心蓝 / 次操作浅蓝填充 /
-    工具透明幽灵 / 危险蓝边描边；全界面不出现红/绿/橙，也不残留原生灰或白底黑边。"""
+    """按钮六档语义（DESIGN_LANGUAGE §4）—— 主操作实心主色 / 次操作浅主色填充 /
+    工具透明幽灵 / 危险 danger 描边（2026-12-17 设计语言：危险档从「蓝边描边」
+    改为 danger 红描边，语义色只此一处允许非主族色）。"""
 
     @staticmethod
     def _block(qss: str, selector: str) -> str:
@@ -2720,34 +2759,39 @@ class TestUnifiedButtons:
         return match.group(1)
 
     def test_base_button_is_secondary_blue(self, qapp):
-        """无标记按钮（提示框的确定/取消等）落浅蓝次操作，不再是原生灰。"""
+        """无标记按钮（提示框的确定/取消等）落浅主色次操作，带 1px 描边。"""
         qss = styles.build_stylesheet()
         base = self._block(qss, "QPushButton")
-        assert f"background: {styles.BTN_SECONDARY}" in base, "按钮应为浅蓝背景"
-        assert f"color: {styles.BTN_PRIMARY}" in base, "按钮应为蓝色字体"
-        assert "border: none" in base, "按钮应无边框"
+        assert f"background: {styles.BTN_SECONDARY}" in base, "按钮应为浅主色背景"
+        assert f"color: {styles.BTN_PRIMARY}" in base, "按钮应为主色字体"
+        assert "border: 1px solid " in base, "按钮统一带 1px 边框（2026-12-18）"
         assert "border-radius: 6px" in base, "按钮应为 6px 圆角"
 
     def test_four_kinds_have_blue_rules(self, qapp):
-        """四档配色各自有规则，且都在蓝色系内。"""
+        """四档配色各自有规则；危险档为 danger 描边（设计语言 §4）。
+        2026-12-18：四档统一带 1px 边框（原本主/次/幽灵档无边框，观感不统一）。"""
         qss = styles.build_stylesheet()
 
         primary = self._block(qss, "QPushButton#PrimaryButton")
         assert f"background: {styles.BTN_PRIMARY}" in primary
         assert "color: #FFFFFF" in primary
         assert "font-weight: 600" in primary, "主操作应加粗"
+        assert "border: 1px solid " in primary
 
         secondary = self._block(qss, "QPushButton#SecondaryButton")
         assert f"background: {styles.BTN_SECONDARY}" in secondary
         assert f"color: {styles.BTN_PRIMARY}" in secondary
+        assert "border: 1px solid " in secondary
 
         ghost = self._block(qss, "QPushButton#GhostButton, QPushButton#ToolButton")
         assert "background: transparent" in ghost
         assert f"color: {styles.BTN_GHOST_TEXT}" in ghost
+        assert "border: 1px solid " in ghost
 
         danger = self._block(qss, "QPushButton#DangerButton")
-        assert "background: #FFFFFF" in danger
-        assert f"border: 1px solid {styles.BTN_PRIMARY}" in danger
+        assert f"background: {styles.CARD}" in danger
+        assert f"color: {styles.DANGER}" in danger
+        assert f"border: 1px solid {styles.DANGER}" in danger
 
     def test_hover_pressed_are_blue_scale(self, qapp):
         """悬停/按下都是蓝色深浅变化，而非旧版灰阶。"""
@@ -2770,27 +2814,44 @@ class TestUnifiedButtons:
         assert window.btn_clear.objectName() == "DangerButton"
         assert window.btn_new_script.objectName() == "SecondaryButton"
 
-    def test_record_action_bar_not_clipped(self, qapp, window):
-        """录制页动作行的按钮不能被压得比理想宽度更窄（否则文字被裁）。
+    def test_stage_and_topbar_not_clipped(self, qapp, window):
+        """新外壳的首屏元素不被压窄 / 裁字：顶栏图标钮 32×32、舞台圆钮 72×72。
 
-        回归背景：加上「续录脚本」后这一行变成 10 个按钮。用全局 14px 左右
-        内边距时，默认 1000x700 窗口下理想宽度合计 954px、实际只有 876px，
-        按钮被压窄、文字左右被裁（实测「打开脚本文件」显示成「开脚本文」、
-        「重置指针」少了「针」）。现在 #RecordActionBar 把内边距收到 9px、
-        间距收到 6px，合计 836px，刚好排得下。以后再往这行加按钮时，这条
-        用例会先失败，避免静默裁字。
+        设计语言 §2 / §9：旧录制页的 10 按钮动作行已取消——传输控制收进舞台，
+        其余收进顶栏「···」更多面板。这里守住新外壳的尺寸契约。
         """
         window.resize(1000, 700)
         window._show_page(PAGE_RECORD)
         _pump(qapp, 80)
-        buttons = (window.btn_start_record, window.btn_append_record,
-                   window.btn_pause_record, window.btn_stop_record,
-                   window.btn_start_play, window.btn_stop_play,
-                   window.btn_reset_step, window.btn_load,
-                   window.btn_save_as, window.btn_clear)
+        # 顶栏：主题切换是带文字的胶囊（与设置齿轮区分开），其余两枚仍 32×32 图标钮
+        assert window.top_bar.btn_theme.height() == 32
+        assert window.top_bar.btn_theme.width() >= 60
+        for btn in (window.top_bar.btn_more, window.top_bar.btn_settings):
+            assert (btn.width(), btn.height()) == (32, 32)
+        for btn in (window.btn_start_record, window.btn_start_play):
+            assert (btn.width(), btn.height()) == (72, 72)
+        # 更多面板里的按钮文字不被按钮边缘裁掉（面板弹出后布局才生效）
+        window.more_panel.adjustSize()
+        window.more_panel.show()
+        _pump(qapp, 30)
         squeezed = [(b.text(), b.width(), b.sizeHint().width())
-                    for b in buttons if b.width() < b.sizeHint().width()]
-        assert squeezed == [], f"这些按钮被压窄，文字会被按钮边缘裁掉：{squeezed}"
+                    for b in (window.btn_load, window.btn_save_as,
+                              window.btn_clear, window.btn_reset_step,
+                              window.btn_duration)
+                    if b.width() < b.sizeHint().width()]
+        window.more_panel.hide()
+        assert squeezed == [], f"更多面板按钮被压窄：{squeezed}"
+        # 步骤编辑按钮栏（含移入的「续录脚本」）在二级窗口里，不被压窄
+        window.open_step_editor()
+        _pump(qapp, 40)
+        head = window.event_list
+        squeezed_head = [(b.text(), b.width(), b.sizeHint().width())
+                         for b in (head.btn_append_record, head.btn_save,
+                                   head.btn_select_all, head.btn_invert,
+                                   head.btn_select_kind)
+                         if b.width() < b.sizeHint().width()]
+        assert squeezed_head == [], f"步骤编辑按钮栏被压窄：{squeezed_head}"
+        window.step_studio.close()
 
 
 class TestScriptsPageStructure:
@@ -2799,7 +2860,7 @@ class TestScriptsPageStructure:
     def test_default_page_is_scripts(self, window, qapp):
         _pump(qapp, 60)
         assert window.pages.currentIndex() == PAGE_SCRIPTS
-        assert window.sidebar._buttons["library"].is_active
+        assert window.tab_bar._buttons["library"].is_active
 
     def test_about_lists_window_scope_and_key_mapping(self, window):
         """关于页功能概览要写明窗口限定与按键映射（v1.3.0 新增两条）。"""
@@ -2814,12 +2875,10 @@ class TestScriptsPageStructure:
         assert "窗口限定录制" in joined
         assert "窗口内按键映射" in joined
 
-    def test_sidebar_order(self, window):
-        """侧边栏前两项是「回放与脚本」「录制」，第三项是「按键映射」。"""
-        keys = list(window.sidebar._buttons.keys())
-        assert keys[0] == "library", keys
-        assert keys[1] == "record", keys
-        assert keys[2] == "keymap", keys
+    def test_tab_order(self, window):
+        """Tab 顺序（§2）：脚本 / 步骤 / 按键映射 / 快捷输入。"""
+        keys = list(window.tab_bar._buttons.keys())
+        assert keys == ["library", "record", "keymap", "quick"], keys
 
     def test_page_has_playback_controls(self, window):
         page = window.page_library
@@ -2832,7 +2891,7 @@ class TestScriptsPageStructure:
         window._show_page(PAGE_RECORD)
         _pump(qapp, 40)
         assert window.pages.currentIndex() == PAGE_RECORD
-        assert window.sidebar._buttons["record"].is_active
+        assert window.tab_bar._buttons["record"].is_active
 
     def test_status_bar_mirrored_on_scripts_page(self, window, qapp):
         _load_into_window(window, _sample_events())
@@ -3468,7 +3527,61 @@ class TestAppendRecording:
 
 
 # ===========================================================================
-# 批量选择：按类型全选 + 鼠标框选
+# 二级窗口：左侧「插入新步骤」树形栏
+# ===========================================================================
+class TestStepStudioInsertTree:
+    """树形栏两级（类别 → 类型）+ 数量跟随步骤 + 双击请求插入。"""
+
+    def _prepare(self, window, qapp):
+        _load_into_window(window, _sample_events())
+        _install_null_controllers(window)
+        window.open_step_editor()
+        _pump(qapp, 60)
+        return window.step_studio
+
+    def test_tree_has_two_levels_with_kinds(self, window, qapp):
+        from ui.step_studio import INSERT_TREE
+
+        studio = self._prepare(window, qapp)
+        tree = studio.tree
+        assert tree.topLevelItemCount() == len(INSERT_TREE)
+        for row, (category, kinds) in enumerate(INSERT_TREE):
+            parent = tree.topLevelItem(row)
+            assert parent.text(0).startswith(category)
+            assert parent.childCount() == len(kinds)
+            for col, (kind, label) in enumerate(kinds):
+                child = parent.child(col)
+                assert child.data(0, Qt.UserRole) == kind
+                assert label in child.text(0)
+
+    def test_counts_follow_steps(self, window, qapp):
+        studio = self._prepare(window, qapp)
+        clicks = sum(1 for s in window.event_list.steps if s.kind == "click")
+        assert f"({clicks})" in studio._kind_items["click"].text(0)
+
+    def test_double_click_leaf_requests_insert(self, window, qapp, monkeypatch):
+        studio = self._prepare(window, qapp)
+        seen: list[str] = []
+        studio.insert_kind_requested.connect(seen.append)
+        # 主窗口的插入链路会弹参数弹窗：这里直接取消，避免测试里弹真模态框
+        monkeypatch.setattr("ui.main_window.edit_step_dialog",
+                            lambda step, parent: None)
+        studio._on_item_activated(studio._kind_items["key"], 0)
+        assert seen == ["key"]
+
+    def test_double_click_category_only_toggles(self, window, qapp):
+        studio = self._prepare(window, qapp)
+        seen: list[str] = []
+        studio.insert_kind_requested.connect(seen.append)
+        parent = studio.tree.topLevelItem(0)
+        expanded = parent.isExpanded()
+        studio._on_item_activated(parent, 0)
+        assert seen == []
+        assert parent.isExpanded() is not expanded
+
+
+# ===========================================================================
+# 批量选择：按类型全选 + 鼠标框选（v1.2.0 交互逻辑）
 # ===========================================================================
 class TestBatchSelection:
     """「全选此类型」与「按住左键框选」两种批量勾选方式。
@@ -3479,6 +3592,7 @@ class TestBatchSelection:
     def _prepare(self, window, qapp):
         _load_into_window(window, _sample_events())
         _install_null_controllers(window)
+        window.open_step_editor()           # 编辑器在二级窗口里，需打开才有真实几何
         _pump(qapp, 60)
         return window.event_list
 
@@ -3549,7 +3663,35 @@ class TestBatchSelection:
         assert not editor.btn_delete.isEnabled()
         assert "没有" in window.message_label.text()
 
-    # ---------------- 任务 2：鼠标框选 ----------------
+    # ---------------- 任务 2：鼠标框选（v1.2.0 交互） ----------------
+    def test_table_rows_cover_every_step(self, window, qapp):
+        """每个步骤在列表里都有一行（勾选 / 序号 / 类型 / 内容 / 时间齐全）。"""
+        editor = self._prepare(window, qapp)
+        assert editor.row_count > 0
+        assert editor.table.rowCount() == editor.row_count
+        for i in range(editor.row_count):
+            assert editor.table.item(i, 0) is not None
+            assert editor.table.item(i, 1).text() == str(i + 1)
+            assert editor.table.item(i, 2).text()
+            assert editor.table.item(i, 3).text()
+            assert editor.table.item(i, 4).text()
+
+    def test_checkbox_toggles_row(self, window, qapp):
+        """点第一列复选框 = 切换该行勾选（批量选择入口）。"""
+        from ui.event_list import COL_CHECK, ROLE_CHECKED
+
+        editor = self._prepare(window, qapp)
+        editor.clear_selection()
+        editor._on_cell_clicked(1, COL_CHECK)
+        _pump(qapp, 40)
+        assert editor.checked_indices() == [1]
+        assert bool(editor.table.item(1, COL_CHECK).data(ROLE_CHECKED)) is True
+
+        editor._on_cell_clicked(1, COL_CHECK)
+        _pump(qapp, 40)
+        assert editor.checked_indices() == []
+        assert bool(editor.table.item(1, COL_CHECK).data(ROLE_CHECKED)) is False
+
     def test_table_uses_row_extended_selection(self, window, qapp):
         """表格必须开着「整行 + 扩展选择」，否则橡皮筋拖动根本不会出现。"""
         from PySide6.QtWidgets import QAbstractItemView
@@ -4729,7 +4871,7 @@ class TestHotkeyProfileGUI:
         for action, edit in fresh.page_settings._edits.items():
             assert edit.token() == "", f"{action} 出厂不该绑键"
         assert "尚未设置" in fresh.hotkey_label.text()
-        assert "未设置" in fresh.sidebar.btn_record.toolTip()
+        assert "未设置" in fresh.tab_bar.btn_record.toolTip()
 
     def test_select_standard_profile_registers_keys(self, fresh, qapp):
         """选中「标准方案」→ 13 个键立刻生效，提示语跟着换成真实按键。"""
@@ -4743,11 +4885,11 @@ class TestHotkeyProfileGUI:
         # 注册表里有这些键（热键真的挂上了，不只是写进配置）
         assert fresh.hotkeys.binding_display("record_stop") == "F9"
         # 侧边栏：功能说明在前，热键在后，且是当前绑定
-        record_tip = fresh.sidebar.btn_record.toolTip()
+        record_tip = fresh.tab_bar.btn_record.toolTip()
         assert record_tip.splitlines()[0].startswith("录制与步骤编辑")
         assert "F9 停止录制" in record_tip
         assert "F11" in record_tip
-        quick_tip = fresh.sidebar.btn_quick.toolTip()
+        quick_tip = fresh.tab_bar.btn_quick.toolTip()
         assert "F1 敲剪贴板" in quick_tip
 
     def test_back_to_unset_releases_keys(self, fresh, qapp):
@@ -4761,7 +4903,7 @@ class TestHotkeyProfileGUI:
         assert fresh.config.hotkeys == {}
         assert fresh.config.hotkey_profile == ""
         assert fresh.hotkeys.binding_display("record_stop") == ""
-        assert "未设置" in fresh.sidebar.btn_record.toolTip()
+        assert "未设置" in fresh.tab_bar.btn_record.toolTip()
 
     def test_edit_key_creates_user_set_file(self, fresh, qapp, tmp_path):
         """改一个键并保存 → 自动新建用户方案文件，内置方案不被改坏。"""
@@ -5051,7 +5193,7 @@ class TestKeyMapPage:
         _pump(qapp, 40)
         assert PAGE_KEYMAP == 2, "按键映射在侧边栏第三位"
         assert window.pages.currentIndex() == PAGE_KEYMAP
-        assert window.sidebar._buttons["keymap"].is_active
+        assert window.tab_bar._buttons["keymap"].is_active
         page = window.page_keymap
         assert page.table.columnCount() == 6
         for attr in ("chk_enabled", "btn_edit", "list_maps", "btn_new_window",
