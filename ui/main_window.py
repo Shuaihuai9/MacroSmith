@@ -51,13 +51,12 @@ from ui.quick_page import QuickInputPage
 from ui.key_map_page import KeyMapPage
 from ui.map_editor import edit_key_map
 from ui.settings import SettingsPage
-from ui.shell import MorePanel, TabBar, TopBar
-from ui.stage import StageWidget
-from ui.step_preview import StepPreviewWidget
-from ui.step_studio import StepStudioDialog
+from ui.shell import MorePanel, TabBar, TopBar, TransportBar
+from ui.step_inspector import (STEP_TILES, StepInspector, cursor_position,
+                              tile_for_step)
 from ui.name_dialog import ask_name, script_stems
 from ui.window_picker import pick_window
-from ui.step_editor import edit_step_dialog
+from ui.step_edit import StepEdit
 from ui.time_dialog import ask_total_duration
 from utils.win_utils import WINDOW_TITLE, ensure_dir, is_admin
 
@@ -281,11 +280,12 @@ class MainWindow(WindowShell):
     # 界面搭建
     # ==================================================================
     def _build_ui(self) -> None:
-        """装配 App Shell：顶栏 52px → Tab 行 40px → 页面栈 → 状态行 36px。
+        """装配 App Shell（方案三「工作台」）：顶栏 52px → 传输条 54px → 页面栈 → 状态行 36px。
 
-        设计语言 §2 冻结骨架（不再有左侧栏）：
-        顶栏 = 宏匠 wordmark + 脚本 chip + 主题 / 「···」/ 设置 三枚图标钮；
-        Tab 行 = 脚本 / 步骤 / 按键映射 / 快捷输入（设置与关于从顶栏进入）。
+        顶栏 = 宏匠 wordmark + 脚本 chip + 未保存徽标 + 5 个文字 Tab
+        （步骤 / 脚本库 / 按键映射 / 快捷输入 / 设置）+ 主题 / 「···」；
+        传输条在任何页面常驻：录制 / 回放 / 暂停 / 停止 + 状态灯 + 回放设置；
+        关于页不占 Tab，从「···」进入。
         """
         self.setWindowTitle(WINDOW_TITLE)
 
@@ -293,13 +293,15 @@ class MainWindow(WindowShell):
         self.content_host_layout.setContentsMargins(0, 0, 0, 0)
         self.content_host_layout.setSpacing(0)
 
-        # ---------------- 顶栏 52px ----------------
+        # ---------------- 顶栏 52px（5 个文字 Tab 并入顶栏） ----------------
         self.top_bar = TopBar(self.content_host)
         self.content_host_layout.addWidget(self.top_bar)
+        # ``self.tab_bar`` 是全程序通用的名字：指向顶栏内嵌的那一个实例
+        self.tab_bar = self.top_bar.tab_bar
 
-        # ---------------- Tab 行 40px ----------------
-        self.tab_bar = TabBar(self.content_host)
-        self.content_host_layout.addWidget(self.tab_bar)
+        # ---------------- 传输条 54px（任何页面常驻） ----------------
+        self.transport = TransportBar(self.content_host)
+        self.content_host_layout.addWidget(self.transport)
 
         # ---------------- 页面栈 ----------------
         self.pages = QStackedWidget(self.content_host)
@@ -314,25 +316,23 @@ class MainWindow(WindowShell):
         self.page_settings = SettingsPage(self.pages)
         self.page_about = self._build_about_page()
         # 顺序必须与 PAGE_* 常量一致：索引写错不会报错，只会静默地把用户
-        # 带到错误的页面。设置 / 关于不在 Tab 行里，从顶栏图标与「···」进入。
+        # 带到错误的页面。关于页不占 Tab，从「···」进入。
         for page in (self.page_library, self.page_record, self.page_keymap,
                      self.page_quick, self.page_settings, self.page_about):
             self.pages.addWidget(page)
         self.pages.setCurrentIndex(PAGE_SCRIPTS)
-        self.tab_bar.set_active("library")     # 默认页「脚本」Tab 高亮
+        self.tab_bar.set_active("library")     # 默认页「脚本库」Tab 高亮
         # 这里把主窗口的属性名指向同一个实例——全程序 20+ 处引用
         # （_on_mode_changed / _set_state / _apply_options_from_config 等）
         # 都不需要改。
         self.mode_combo = self.page_library.mode_combo
 
-        # 步骤精细编辑：二级窗口（非模态）；主界面步骤区只保留只读预览
-        self.event_list = EventListWidget()
-        self.step_studio = StepStudioDialog(self.event_list, self)
-        # 二级窗口左侧「插入新步骤」树形栏 → 在当前选中位置插入该类型
-        self.step_studio.insert_kind_requested.connect(self.insert_step_of_kind)
-
+        # 步骤编辑器就在「步骤」页里：左侧步骤列表 + 右侧共用编辑区（方案三）
         # 顶栏脚本 chip：复用既有 script_name_edit 下拉框对象（接线不改）
         self.top_bar.add_script_widgets(self.script_name_edit, self.btn_new_script)
+        # 「回放设置 ▾」：回放模式 / 循环 / 轮数控件由脚本库页创建，
+        # 装进传输条的弹出面板（对象不变，主窗口的接线与配置读写一行不改）
+        self.transport.attach_play_settings(self.page_library.play_settings)
 
         # 「···」更多面板（Qt.Popup）：续录 / 重置指针 / 另存为 / 打开文件夹 /
         # 重设总时长 / 清空 / 关于。按钮是真正的 QPushButton，既有信号接线全部沿用。
@@ -359,11 +359,9 @@ class MainWindow(WindowShell):
 
     # ------------------------------------------------------------------
     def _build_record_page(self) -> QWidget:
-        """「步骤」Tab：聚光舞台 + 录制范围行 + 步骤预览（顶部脚本 chip 对象在此创建）。
+        """「步骤」页：录制范围 chip 行 + 左列表 / 右共用编辑区（顶部脚本 chip 对象在此创建）。
 
-        舞台（五态换脸）与步骤列表（§8）是 DESIGN_LANGUAGE §2 / §8 / §9 的
-        核心；原录制页的 10 个动作按钮已按规范收纳：开始/暂停/停止进舞台，
-        续录/另存为/打开脚本文件/重置指针/重设总时长/清空进顶栏「···」菜单。
+        录制 / 回放 / 暂停 / 停止不在本页：它们在窗口级传输条上，任何页面常驻。
         """
         page = QWidget(self.pages)
         layout = QVBoxLayout(page)
@@ -376,7 +374,8 @@ class MainWindow(WindowShell):
         self.script_name_edit.setObjectName("ScriptChip")
         # 纯下拉选择：不再允许直接输入名称（重命名走「新建脚本」/另存为）
         self.script_name_edit.setEditable(False)
-        self.script_name_edit.setMinimumWidth(220)
+        # 顶栏宽度不够时这个 chip 先让位（最少 150，长脚本名自动省略号）
+        self.script_name_edit.setMinimumWidth(150)
         self.script_name_edit.setMinimumHeight(30)
         self.script_name_edit.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
         self.script_name_edit.setPlaceholderText("未加载脚本")
@@ -390,15 +389,14 @@ class MainWindow(WindowShell):
         self.btn_new_script.setCursor(Qt.PointingHandCursor)
         self.btn_new_script.setToolTip("新建一个空脚本（会先让你确认名称）")
 
-        # ---------------- 主舞台（聚光区，五态换脸） ----------------
-        self.stage = StageWidget(page)
-        layout.addWidget(self.stage)
-        self.btn_start_record = self.stage.btn_start_record
-        self.btn_start_play = self.stage.btn_start_play
-        self.btn_pause_record = self.stage.btn_pause_record
-        self.btn_stop_record = self.stage.btn_stop_record
-        self.btn_pause_play = self.stage.btn_pause_play
-        self.btn_stop_play = self.stage.btn_stop_play
+        # ---------------- 传输条按钮别名（控件在 TransportBar 里，任何页面常驻） ----------------
+        transport = self.transport
+        self.btn_start_record = transport.btn_start_record
+        self.btn_start_play = transport.btn_start_play
+        self.btn_pause_record = transport.btn_pause_record
+        self.btn_stop_record = transport.btn_stop_record
+        self.btn_pause_play = transport.btn_pause_play
+        self.btn_stop_play = transport.btn_stop_play
 
         # ---------------- 录制范围（紧凑一行） ----------------
         scope_row = QHBoxLayout()
@@ -409,6 +407,9 @@ class MainWindow(WindowShell):
 
         self.radio_scope_full = QRadioButton("全屏", page)
         self.radio_scope_window = QRadioButton("指定窗口", page)
+        # 两个单选 + 严格模式复选统一做成 chip：选中 = 强调蓝底 / 蓝字，未选 = 灰字
+        for chip in (self.radio_scope_full, self.radio_scope_window):
+            chip.setObjectName("ScopeChip")
         self.radio_scope_full.setToolTip("录制整个桌面（原有行为）")
         self.radio_scope_window.setToolTip(
             "只录制指定窗口：切到别的窗口时的操作不会记入脚本")
@@ -424,13 +425,14 @@ class MainWindow(WindowShell):
         scope_row.addWidget(self.lbl_scope_target)
 
         self.btn_pick_window = QPushButton("选择窗口", page)
-        self.btn_pick_window.setObjectName("SecondaryButton")
+        self.btn_pick_window.setObjectName("GhostButton")
         self.btn_pick_window.setCursor(Qt.PointingHandCursor)
         self.btn_pick_window.setToolTip("选择目标窗口（可倒计时抓取当前前台窗口）")
         scope_row.addWidget(self.btn_pick_window)
 
         # 严格模式（第四阶段）：窗口判定是否只认目标窗口本身。
-        self.chk_scope_strict = QCheckBox("严格模式（只认目标窗口本身）", page)
+        self.chk_scope_strict = QCheckBox("严格模式", page)
+        self.chk_scope_strict.setObjectName("ScopeChip")
         self.chk_scope_strict.setToolTip(
             "关（默认）：目标程序自己的右键菜单、下拉列表、对话框也算「在窗口里」，"
             "所以菜单操作录得到。\n"
@@ -439,11 +441,6 @@ class MainWindow(WindowShell):
         self.chk_scope_strict.setCursor(Qt.PointingHandCursor)
         self.chk_scope_strict.toggled.connect(self._on_scope_strict_toggled)
         scope_row.addWidget(self.chk_scope_strict)
-
-        self.lbl_scope_hint = QLabel(
-            "指定窗口时：切到其他窗口的操作不会记入脚本。", page)
-        self.lbl_scope_hint.setObjectName("Hint")
-        scope_row.addWidget(self.lbl_scope_hint)
         scope_row.addStretch(1)
         layout.addLayout(scope_row)
 
@@ -454,10 +451,19 @@ class MainWindow(WindowShell):
         self.btn_pick_window.clicked.connect(self._on_pick_scope_window)
         self._restore_scope_ui()
 
-        # ---------------- 步骤预览（只读；精细编辑在二级窗口里） ----------------
-        self.step_preview = StepPreviewWidget(page)
-        self.step_preview.open_requested.connect(self.open_step_editor)
-        layout.addWidget(self.step_preview, 1)
+        # ---------------- 步骤工作台：左列表 + 右侧共用编辑区（方案三） ----------------
+        # 左：步骤列表（单击选中 = 右侧出现它的表单；双击 = 执行这一步）
+        # 右：同一块区域的空态 / 插入面板 / 步骤表单三态切换，全程不弹窗
+        self.event_list = EventListWidget(page)
+        self.step_inspector = StepInspector(page)
+        # 刚插入、还没点「✓ 完成」的那一步（右侧表单显示「撤销这次插入」）
+        self._inspector_inserted_row = -1
+        work = QHBoxLayout()
+        work.setSpacing(12)
+        # 右侧编辑面板比列表窄（2026-12-27 用户要求收窄，给「内容」列多留宽度）
+        work.addWidget(self.event_list, 5)
+        work.addWidget(self.step_inspector, 3)
+        layout.addLayout(work, 1)
 
         page.setMinimumHeight(380)
         return page
@@ -490,13 +496,6 @@ class MainWindow(WindowShell):
         self.loop_label.setToolTip("循环回放的当前轮次（只作用于模式一）")
         self.loop_label.setVisible(False)
         layout.addWidget(self.loop_label)
-
-        # 「未保存」提示：仅在 is_dirty 为真时显示，保存后自动隐藏。
-        self.dirty_label = QLabel("未保存")
-        self.dirty_label.setObjectName("StepProgress")
-        self.dirty_label.setToolTip("当前脚本有尚未写回磁盘的修改")
-        self.dirty_label.setVisible(False)
-        layout.addWidget(self.dirty_label)
 
         # 状态消息：占中间弹性区（放不下的部分悬停可看 tooltip 全文）
         self.message_label = QLabel("准备就绪")
@@ -649,15 +648,26 @@ class MainWindow(WindowShell):
 
         self.mode_combo.currentIndexChanged.connect(self._on_mode_changed)
 
-        # 步骤编辑器（二级窗口里的 ``self.event_list``）
+        # 步骤工作台：左列表 + 右侧共用编辑区
         self.event_list.row_activated.connect(self._on_row_activated)
         self.event_list.edit_requested.connect(self._on_edit_action)
         # 框选 / 按类型全选的结果由列表自己算，主窗口只负责把提示显示到状态栏
         self.event_list.hint.connect(self._set_message)
-        # 主界面只读预览跟随编辑器数据同步
-        self.event_list.steps_changed.connect(self.step_preview.set_steps)
-        self.event_list.highlight_changed.connect(self.step_preview.set_highlight)
-        self.event_list.steps_changed.connect(self.step_studio.refresh_counts)
+        # 单击某一行 → 右侧编辑区切到这一步的表单；「＋ 插入新步骤」→ 插入面板
+        self.event_list.focus_changed.connect(self._on_step_focused)
+        self.event_list.insert_requested.connect(self.show_insert_panel)
+        # 行内悬停操作 ✎ ↑ ↓ ✕：按行处理（不走「勾选」那套批量入口）
+        self.event_list.row_action.connect(self._on_row_action)
+        # 右侧编辑区：字段改动即应用；插入 / 执行 / 复制 / 删除 / 撤销
+        ins = self.step_inspector
+        ins.insert_requested.connect(self.insert_step_tile)
+        ins.apply_requested.connect(self._on_inspector_apply)
+        ins.back_requested.connect(self.show_insert_panel)
+        ins.run_requested.connect(self._on_row_activated)
+        ins.duplicate_requested.connect(self.duplicate_step)
+        ins.split_requested.connect(self.split_step)
+        ins.delete_requested.connect(self.delete_step)
+        ins.undo_insert_requested.connect(self.undo_insert_step)
         # 二级窗口左侧树形栏的数量跟随编辑器数据同步
 
         # 「回放与脚本」页（原脚本库）
@@ -667,8 +677,8 @@ class MainWindow(WindowShell):
         self.page_library.load_requested.connect(self.load_selected_script)
         self.page_library.release_requested.connect(self.release_script)
         self.page_library.refresh_requested.connect(self.refresh_script_library)
-        self.page_library.play_requested.connect(self.start_replay)
-        self.page_library.stop_play_requested.connect(self.stop_replay)
+        self.page_library.open_dir_requested.connect(self.open_script_folder)
+        self.page_library.duplicate_requested.connect(self.duplicate_selected_script)
         self.page_library.loop_changed.connect(self.on_loop_changed)
 
         # 设置页
@@ -701,6 +711,9 @@ class MainWindow(WindowShell):
         self.page_keymap.map_selected.connect(self._on_map_selected)
         self.page_keymap.delete_map_requested.connect(self._on_delete_map)
         self.page_keymap.enabled_toggled.connect(self._on_key_map_enabled)
+        # 明细行内的悬停操作：✎ 进遮罩改这一条 / ✕ 删除这一条并立即落盘
+        self.page_keymap.edit_mapping_requested.connect(self._on_edit_key_mapping)
+        self.page_keymap.remove_mapping_requested.connect(self._on_remove_key_mapping)
         self.sig_keymap_fired.connect(self._on_key_map_fired)
         self.sig_keymap_error.connect(self._set_message)
 
@@ -1208,18 +1221,17 @@ class MainWindow(WindowShell):
         window_mode = bool(self.radio_scope_window.isChecked())
         self.lbl_scope_target.setVisible(window_mode)
         self.btn_pick_window.setVisible(window_mode)
-        self.lbl_scope_hint.setVisible(window_mode)
         self.chk_scope_strict.setVisible(window_mode)
         if not window_mode:
             return
         target = self._scope_target
         if target is None:
-            self.lbl_scope_target.setText("尚未选择窗口")
+            self.lbl_scope_target.setText("：尚未选择窗口")
             return
         # 只在切换/选择时查一次，不参与录制时的逐帧刷新
         found = ws.resolve(target) is not None
         self.lbl_scope_target.setText(
-            target.describe() + ("" if found else "（当前未找到）"))
+            "：" + target.describe() + ("" if found else "（当前未找到）"))
 
     def _on_scope_mode_toggled(self, checked: bool) -> None:
         if not checked or self._scope_loading:
@@ -1388,14 +1400,33 @@ class MainWindow(WindowShell):
     def _on_edit_key_map(self) -> None:
         self._open_key_map_editor(force_pick=False)
 
+    def _on_edit_key_mapping(self, row: int) -> None:
+        """明细行里的 ✎：打开遮罩并直接进到这一条映射的编辑表单。"""
+        self._open_key_map_editor(force_pick=False, focus_index=int(row))
+
+    def _on_remove_key_mapping(self, row: int) -> None:
+        """明细行里的 ✕：删掉这一条映射并立即落盘（其余映射原样保留）。"""
+        ref = self._map_target
+        if ref is None or not (0 <= int(row) < len(self._key_map.items)):
+            return
+        removed = self._key_map.items[int(row)]
+        items = [m for index, m in enumerate(self._key_map.items) if index != int(row)]
+        error = self._commit_key_map(ref, items, self._key_map.name)
+        if error:
+            self._set_message(error)
+        else:
+            self._set_message(
+                f"已删除映射「{removed.display_key}」（{removed.display_kind}）。")
+
     def _on_new_map_window(self) -> None:
         self._open_key_map_editor(force_pick=True)
 
-    def _open_key_map_editor(self, force_pick: bool) -> None:
+    def _open_key_map_editor(self, force_pick: bool, focus_index: int = -1) -> None:
         """打开全屏编辑遮罩：选窗口 → 在窗口上取点编辑 → 完成编辑即保存。
 
         ``force_pick=True``：无论是否已绑定窗口，都先让用户点一个窗口
-        （页面左侧「选择新窗口」）。
+        （页面左侧「选择新窗口」）。``focus_index``：打开后直接进到第几条映射的
+        编辑表单（-1 = 停在列表）。
 
         ★ 编辑期间**挂起全局热键**：用户要把 F6/F9 这类键录进映射，热键必须让路，
         否则按一下就开始录制/回放了。遮罩里的编辑也在此期间暂停映射本身。
@@ -1427,7 +1458,8 @@ class MainWindow(WindowShell):
                 self._hotkey_bindings(), self._map_hotkey_labels(),
                 # 名称跟着窗口走：新窗口从空白开始起名
                 "" if force_pick else self._key_map.name,
-                validator=self._commit_key_map, force_pick=force_pick)
+                validator=self._commit_key_map, force_pick=force_pick,
+                focus_index=-1 if force_pick else int(focus_index))
         except Exception:
             # 遮罩打不开时必须让用户看到原因：否则表现就是"点了没反应"。
             log.exception("打开按键映射编辑遮罩失败")
@@ -1784,13 +1816,13 @@ class MainWindow(WindowShell):
         if append:
             self._set_message(
                 f"续录完成：新增 {len(added)} 条事件、{len(self._script_steps)} 个步骤，"
-                f"当前共 {len(events)} 条事件，总时长 {duration / 1000:.2f} 秒。"
+                f"当前共 {len(events)} 条事件，总时长 {ep.format_clock(duration)}。"
                 "可在下方勾选编辑，或直接回放。"
             )
         else:
             message = (
                 f"录制完成：共 {len(events)} 条事件、"
-                f"{len(self._script_steps)} 个步骤，时长 {duration / 1000:.2f} 秒。"
+                f"{len(self._script_steps)} 个步骤，时长 {ep.format_clock(duration)}。"
                 "可在下方勾选编辑，或直接回放。"
             )
             if skipped:
@@ -1864,8 +1896,8 @@ class MainWindow(WindowShell):
                 text += "（未以管理员运行：腾讯系界面可能录不到按键，请用管理员身份启动）"
             self.message_label.setText(text)
             self.event_count_label.setText(f"事件 {total} 条")
-            # 主舞台大计时 + 已捕获计数（录制态）
-            self.stage.set_record_stats(
+            # 传输条：录制计时 + 已捕获计数
+            self.transport.set_record_stats(
                 self.recorder.elapsed_ms(),
                 f"已捕获 {total} 条事件 · {len(self._script_steps)} 步")
 
@@ -2313,13 +2345,13 @@ class MainWindow(WindowShell):
             self._move_steps(selected, 1)
 
     def edit_step_params(self, row: int) -> None:
-        """编辑某一步的全部参数（动作/坐标、时间、长按、无限连击）。
+        """让右侧编辑区显示某一步的表单（动作 / 坐标 / 键 / 时间 / 高级选项）。
 
-        第十阶段（任务 2）：时间编辑已合并进本弹窗（起始时间 + 持续时长），
+        第十阶段（任务 2）：时间编辑已合并进同一表单（起始时间 + 持续时长），
         不再有独立的「改这一步时间」按钮。
 
-        编辑顺序：先重建事件内容（动作/坐标/键/高级选项）→ 再调持续时长
-        → 最后调起始时间（后续步骤平移）。
+        方案三之后不再弹窗：参数表单就在「步骤」页右侧区域里，改字段即生效
+        （应用逻辑见 :meth:`apply_step_edit_values`）。
         """
         if self.state in (State.RECORDING, State.RECORD_PAUSED):
             self._set_message("正在录制中，无法编辑步骤。")
@@ -2328,7 +2360,7 @@ class MainWindow(WindowShell):
             self._set_message("回放中无法编辑步骤，请先停止回放。")
             return
         if not (0 <= row < len(self._script_steps)):
-            self._set_message("请先在列表里点选（或用复选框勾选）要编辑的步骤。")
+            self._set_message("请先在列表里点选要编辑的步骤。")
             return
 
         step = self._script_steps[row]
@@ -2336,55 +2368,91 @@ class MainWindow(WindowShell):
             self._set_message(f"暂不支持编辑「{step.kind_label}」类型的步骤。")
             return
 
-        # 步间空白间隔（任务 2）：交给弹窗预填「与上一步 / 与下一步的间隔」。
-        # 首步没有上一步、末步没有下一步，对应位置传 None 表示不可编辑
-        # （最后一步之后本来就不需要间隔）。
-        gaps = ep.step_gaps(self._script_steps)
-        prev_gap = gaps[row] if row > 0 else None
-        next_gap = gaps[row + 1] if row + 1 < len(gaps) else None
+        self.event_list.set_focus_row(row)
+        # 焦点行本来就在这一行时 set_focus_row 不会发信号，这里补一次刷新
+        self.step_inspector.show_step(step, row)
 
-        edit = edit_step_dialog(step, self,
-                                gap_before_ms=prev_gap, gap_after_ms=next_gap)
-        if edit is None:
+    def _on_row_action(self, action: str, row: int) -> None:
+        """步骤行尾的悬停操作：``edit`` / ``up`` / ``down`` / ``delete``（只作用于这一行）。"""
+        if self.state in (State.RECORDING, State.RECORD_PAUSED, State.REPLAYING, State.PAUSED):
+            self._set_message("录制或回放中，无法编辑步骤。")
             return
+        if not (0 <= row < len(self._script_steps)):
+            return
+        if action == "edit":
+            self.edit_step_params(row)
+        elif action == "up":
+            self._move_steps([row], -1)
+        elif action == "down":
+            self._move_steps([row], 1)
+        elif action == "delete":
+            self.delete_step(row)
 
-        # ---- 「拆分为独立单击」：把连击步骤还原成 N 个独立步骤 ----
-        if edit.split_clicks:
-            groups = ep.split_click_step(step)
-            if len(groups) <= 1:
-                self._set_message("这一步本来就是单击，无需拆分。")
-                return
-            try:
-                edited = ep.replace_step_with_many(self._script_steps, row, groups,
-                                                   kind="click")
-            except ep.StepEditError as exc:
-                self._set_message(str(exc))
-                return
-            total = len(self._build_steps(edited))
-            self._apply_step_edit(lambda _steps: edited, "")
-            self.event_list.set_checked([row])
-            self._set_message(
-                f"已把第 {row + 1} 步「{step.description}」拆分为 "
-                f"{len(groups)} 个独立单击步骤（现共 {total} 步）。"
-                f"拆分结果带边界标记，不会被自动合并粘回去。"
-            )
+    def _on_step_focused(self, row: int) -> None:
+        """列表选中行变化：右侧编辑区切到这一步的表单（-1 = 回到空态）。"""
+        if not (0 <= row < len(self._script_steps)):
+            if self.step_inspector.mode != "pick":
+                self.step_inspector.show_empty()
             return
+        step = self._script_steps[row]
+        if step.kind not in ("click", "multi", "move", "scroll", "key", "combo"):
+            self.step_inspector.show_empty()
+            return
+        self.step_inspector.show_step(
+            step, row, inserted=self._inspector_inserted_row == row)
+
+    def _on_inspector_apply(self, edit: StepEdit) -> None:
+        """右侧表单里改了字段：立刻应用到当前行。"""
+        row = self.step_inspector.current_row
+        if not (0 <= row < len(self._script_steps)):
+            return
+        self.apply_step_edit_values(row, edit)
+
+    def apply_step_edit_values(self, row: int, edit: StepEdit) -> None:
+        """把一份 :class:`StepEdit` 应用到第 ``row`` 步（表单 / 插入后编辑共用）。
+
+        编辑顺序：先重建事件内容（动作 / 坐标 / 键 / 高级选项）→ 再调持续时长
+        → 最后调起始时间（后续步骤平移）。类型没跨族时沿用原步骤的内部节奏，
+        跨族（如键盘 → 鼠标）时直接按新参数构造事件。
+        """
+        step = self._script_steps[row]
+        same_family = (edit.kind == step.kind
+                       or (edit.kind in ("click", "multi")
+                           and step.kind in ("click", "multi")))
 
         # ---- 第一步：重建事件内容（动作/坐标/键 + 长按/无限连击元数据）----
         try:
-            new_events = ep.rebuild_step_events(
-                step,
-                x=edit.x, y=edit.y,
-                button=edit.button, click_count=edit.click_count,
-                key=edit.key, vk=edit.vk,
-                modifiers=edit.modifiers,
-                dx=edit.dx, dy=edit.dy,
-                explicit_hold_ms=edit.explicit_hold_ms,
-                infinite_repeat=edit.infinite_repeat,
-                repeat_interval_ms=edit.repeat_interval_ms,
-                start_x=edit.start_x, start_y=edit.start_y,
-                duration_ms=edit.duration_ms,
-            )
+            if same_family:
+                new_events = ep.rebuild_step_events(
+                    step,
+                    x=edit.x, y=edit.y,
+                    button=edit.button, click_count=edit.click_count,
+                    key=edit.key, vk=edit.vk,
+                    modifiers=edit.modifiers,
+                    dx=edit.dx, dy=edit.dy,
+                    explicit_hold_ms=edit.explicit_hold_ms,
+                    infinite_repeat=edit.infinite_repeat,
+                    repeat_interval_ms=edit.repeat_interval_ms,
+                    start_x=edit.start_x, start_y=edit.start_y,
+                    duration_ms=edit.duration_ms,
+                )
+            else:
+                new_events, _desc = ep.make_step_events(
+                    "click" if edit.kind in ("click", "multi") else edit.kind,
+                    x=edit.x if edit.x is not None else 0,
+                    y=edit.y if edit.y is not None else 0,
+                    button=edit.button or "left",
+                    key=edit.key or "vk:65",
+                    dx=edit.dx or 0, dy=edit.dy if edit.dy is not None else -1,
+                    repeat=max(1, int(edit.click_count or 1)),
+                    modifiers=edit.modifiers,
+                )
+                new_events = ep.rebuild_step_events(
+                    ep.build_steps(new_events)[0],
+                    explicit_hold_ms=edit.explicit_hold_ms,
+                    infinite_repeat=edit.infinite_repeat,
+                    repeat_interval_ms=edit.repeat_interval_ms,
+                )
         except ep.StepEditError as exc:
             self._set_message(str(exc))
             return
@@ -2455,11 +2523,16 @@ class MainWindow(WindowShell):
                 extras.append("取消无限连击")
         extra_str = "，" + "、".join(extras) if extras else ""
 
+        inserted = self._inspector_inserted_row == row
         self.event_list.set_checked([row])
-        self._set_message(
-            f"第 {row + 1} 步已修改：{old_desc} → {new_desc}{extra_str}"
-            f"（{len(self._script_steps)} 步，时间戳已重排）。"
-        )
+        self.event_list.set_focus_row(row)
+        # 右侧表单回填新值（标题 / 时间 / 持续时长跟着数据走）
+        self.step_inspector.show_step(new_step, row, inserted=inserted)
+        if not inserted:
+            self._set_message(
+                f"第 {row + 1} 步已修改：{old_desc} → {new_desc}{extra_str}"
+                f"（{len(self._script_steps)} 步，时间戳已自动重排）。"
+            )
 
     def _move_steps(self, selected: list[int], delta: int) -> None:
         """上移/下移选中的步骤，并在重排后恢复它们的勾选状态。"""
@@ -2546,65 +2619,124 @@ class MainWindow(WindowShell):
         self.is_dirty = mark_unsaved
         self._set_state(self.state)
 
-    def insert_step_of_kind(self, kind: str) -> None:
-        """二级窗口左侧树形栏双击某个类型 → 在当前选中位置插入该类型的新步骤。"""
+    # ------------------------------------------------------------------
+    # 插入新步骤（方案三：右侧编辑区点一下类型即插入，然后在同一区域改参数）
+    # ------------------------------------------------------------------
+    def show_insert_panel(self) -> None:
+        """右侧编辑区切到「插入新步骤」面板（全部类型一列平铺）。"""
         if self.state in (State.RECORDING, State.RECORD_PAUSED):
-            self._set_message("正在录制中，无法编辑步骤。")
+            self._set_message("正在录制中，无法插入步骤。")
             return
-        self.insert_step_at(self.event_list.insert_position(), kind)
+        if self.state in (State.REPLAYING, State.PAUSED):
+            self._set_message("回放中无法插入步骤，请先停止回放。")
+            return
+        position = self.event_list.insert_position()
+        if position <= 0:
+            where = "插入位置：第 1 步之前（开头）"
+        elif position >= len(self._script_steps):
+            where = "插入位置：末尾"
+        else:
+            where = f"插入位置：第 {position} 步之后"
+        self.step_inspector.show_pick(where)
 
-    def insert_step_at(self, position: int, kind: str) -> None:
-        """按给定类型：构造默认事件 → 编辑弹窗 → 插入到指定位置。"""
-        # 第一步：构造默认事件 + 临时 Step，弹出对应的编辑弹窗
+    def insert_step_tile(self, tile_id: str) -> None:
+        """点了一下某个类型：按默认参数直接插入，右侧切到新步骤的表单。"""
+        from ui.step_inspector import TILE_BY_ID
+
+        tile = TILE_BY_ID.get(tile_id)
+        if tile is None:
+            return
+        if self.state in (State.RECORDING, State.RECORD_PAUSED, State.REPLAYING,
+                          State.PAUSED):
+            self._set_message("录制 / 回放中无法插入步骤。")
+            return
+        x, y = cursor_position()
         try:
-            default_events, default_desc = ep.make_step_events(kind)
+            new_events, _desc = ep.make_step_events(
+                tile.kind, x=x, y=y, button=tile.button,
+                repeat=max(1, tile.clicks), dx=tile.dx, dy=tile.dy or -1,
+                modifiers=["Ctrl"] if tile.kind == "combo" else None)
+            events, index = ep.insert_step(self._script_steps,
+                                            self.event_list.insert_position(),
+                                            new_events)
         except ep.StepEditError as exc:
             self._set_message(str(exc))
             return
-
-        # 用 build_steps 把默认事件转成 Step（单步），供编辑弹窗使用
-        temp_steps = ep.build_steps(default_events)
-        if not temp_steps:
-            self._set_message("无法创建该类型的步骤。")
-            return
-        temp_step = temp_steps[0]
-
-        edit = edit_step_dialog(temp_step, self)
-        if edit is None:
-            return
-
-        # 第三步：用编辑结果重建事件
-        try:
-            new_events = ep.rebuild_step_events(
-                temp_step,
-                x=edit.x, y=edit.y,
-                button=edit.button, click_count=edit.click_count,
-                key=edit.key, vk=edit.vk,
-                modifiers=edit.modifiers,
-                dx=edit.dx, dy=edit.dy,
-                explicit_hold_ms=edit.explicit_hold_ms,
-                infinite_repeat=edit.infinite_repeat,
-                repeat_interval_ms=edit.repeat_interval_ms,
-                start_x=edit.start_x, start_y=edit.start_y,
-                duration_ms=edit.duration_ms,
-            )
-        except ep.StepEditError as exc:
-            self._set_message(str(exc))
-            return
-
-        # 第四步：插入到指定位置
-        try:
-            events, index = ep.insert_step(
-                self._script_steps, position, new_events,
-                description=temp_step.description)
-        except ep.StepEditError as exc:
-            self._set_message(str(exc))
-            return
+        self._inspector_inserted_row = index
         self._set_steps(events, self._build_steps(events), [index])
-        total = len(self._script_steps)
+        self.event_list.set_focus_row(index)
+        self.step_inspector.show_step(self._script_steps[index], index, inserted=True)
         self._set_message(
-            f"已在第 {index + 1} 步插入新步骤（共 {total} 步），时间戳已自动重排。"
-        )
+            f"已插入第 {index + 1} 步「{self._script_steps[index].description}」"
+            f"（共 {len(self._script_steps)} 步），右侧可直接修改参数。")
+
+    def undo_insert_step(self, row: int) -> None:
+        """「撤销这次插入」：删掉刚插入的那一步，右侧回到插入面板。"""
+        if not (0 <= row < len(self._script_steps)):
+            return
+        desc = self._script_steps[row].description
+        self._inspector_inserted_row = -1
+        self._apply_step_edit(lambda steps: ep.delete_steps(steps, [row]),
+                              f"已撤销插入「{desc}」")
+        self.show_insert_panel()
+
+    def delete_step(self, row: int) -> None:
+        """右侧表单「删除」：删掉当前这一步。"""
+        if not (0 <= row < len(self._script_steps)):
+            return
+        if len(self._script_steps) <= 1:
+            self._set_message("脚本至少保留一步；要清空请用「···」里的「清空」。")
+            return
+        desc = self._script_steps[row].description
+        if self._inspector_inserted_row == row:
+            self._inspector_inserted_row = -1
+        self._apply_step_edit(lambda steps: ep.delete_steps(steps, [row]),
+                              f"已删除「{desc}」")
+        self.step_inspector.show_empty()
+
+    def duplicate_step(self, row: int) -> None:
+        """右侧表单「复制」：在这一步后面插入一份同样的步骤。"""
+        if not (0 <= row < len(self._script_steps)):
+            return
+        source = self._script_steps[row]
+        try:
+            events, index = ep.insert_step(self._script_steps, row + 1,
+                                           [dict(e) for e in source.events])
+        except ep.StepEditError as exc:
+            self._set_message(str(exc))
+            return
+        self._inspector_inserted_row = -1
+        self._set_steps(events, self._build_steps(events), [index])
+        self.event_list.set_focus_row(index)
+        self._set_message(f"已复制第 {row + 1} 步，副本在第 {index + 1} 步。")
+
+    def split_step(self, row: int) -> None:
+        """右侧表单「拆成单击」：把这一步的 N 连击拆成 N 个独立的单击步骤。
+
+        拆出来的每一步都带边界标记，之后开关「合并连击」也不会再粘回去。
+        """
+        if not (0 <= row < len(self._script_steps)):
+            return
+        groups = ep.split_click_step(self._script_steps[row])
+        if len(groups) <= 1:
+            self._set_message("这一步本来就是单击，无需拆分。")
+            return
+        self._inspector_inserted_row = -1
+        count = len(groups)
+        self._apply_step_edit(
+            lambda steps: ep.replace_step_with_many(steps, row, groups),
+            f"已拆分为 {count} 个独立单击步骤")
+        self.step_inspector.show_empty()
+
+    def insert_step_of_kind(self, kind: str) -> None:
+        """兼容旧入口：按 core 类型名插入（映射到插入面板里对应的类型）。"""
+        from ui.step_inspector import STEP_TILES
+
+        for tile in STEP_TILES:
+            if tile.kind == kind and tile.clicks <= 1:
+                self.show_insert_panel()
+                self.insert_step_tile(tile.id)
+                return
 
     # edit_step_time 已合并到 edit_step_params（编辑这一步弹窗内含时间区），
     # 时间列双击与右键「编辑这一步」统一走 edit_step_params。
@@ -2810,7 +2942,7 @@ class MainWindow(WindowShell):
         duration = ep.events_duration_ms(self._script_events) / 1000.0
         self._set_message(
             f"已载入 {Path(path).name}：{len(self._script_events)} 条事件 / "
-            f"{len(self._script_steps)} 步，时长 {duration:.2f} 秒。"
+            f"{len(self._script_steps)} 步，时长 {ep.format_clock(duration * 1000)}。"
         )
         # 载入后内容从无到有，按钮可用状态要跟着刷新
         self._set_state(self.state)
@@ -2956,17 +3088,50 @@ class MainWindow(WindowShell):
             self._set_message("正在录制中，无法加载脚本。")
             return
         if self._current_script == path:
-            self._set_message(f"「{path.name}」已经是当前脚本，可直接点「开始回放」。")
+            self._set_message(f"「{path.name}」已经是当前脚本，可直接点「▶ 回放」。")
             return
         if not self._confirm_discard_unsaved("加载脚本"):
             return
         if self.load_script_file(path) is not None:
-            # 停留在本页，方便直接回放
+            # 停留在本页，方便直接回放（回放钮在传输条上，任何页面都能点）
             self._show_page(PAGE_SCRIPTS)
             self._set_message(
                 f"已加载：{path.name}（{len(self._script_steps)} 步），"
-                f"点「开始回放」即可执行。"
+                f"点传输条上的「▶ 回放」即可执行；步骤内容在「步骤」页查看。"
             )
+
+    def duplicate_selected_script(self) -> None:
+        """脚本库行内「另存一份」：把选中的脚本文件复制成一个新脚本。"""
+        path = self.page_library.selected_path()
+        if path is None:
+            self._set_message("请先在脚本库中选择一个脚本。")
+            return
+        try:
+            payload = ep.load_script(path)
+        except ep.ScriptError as exc:
+            self._set_message(f"「{path.name}」读取失败（{exc}），无法另存。")
+            return
+        name = ask_name(
+            "另存一份", f"把「{path.stem}」复制为新脚本，名称：",
+            initial=f"{path.stem}-副本",
+            hint="原脚本保持不变；新脚本与它内容相同、各自独立。",
+            existing=script_stems(path.parent), parent=self,
+        )
+        if not name:
+            return
+        target = path.with_name(_safe_filename(name) + ".json")
+        if target.exists():
+            QMessageBox.warning(self, "另存一份", f"目标文件已存在：{target.name}")
+            return
+        try:
+            ep.save_script(target, name, payload.get("events", []),
+                           int(payload.get("duration_ms") or 0))
+        except (OSError, ep.ScriptError) as exc:
+            self._on_error(f"另存失败：{exc}")
+            return
+        self.refresh_script_library()
+        self.page_library.select_path(target)
+        self._set_message(f"已另存为：{target.name}")
 
     def create_script(self) -> None:
         """新建一个空脚本（弹窗输入名称 → 建文件 → 加入下拉框并选中）。
@@ -3330,10 +3495,10 @@ class MainWindow(WindowShell):
         qss = styles.build_stylesheet()
         QApplication.instance().setStyleSheet(qss)
         self.setStyleSheet(qss)
-        # 自绘控件（顶栏图标钮 / 舞台圆钮）下次 paint 自动取新 token；
+        # 自绘控件（顶栏图标钮 / 传输条状态灯 / 步骤行）下次 paint 自动取新 token；
         # 这里补一次重绘与顶栏主题钮图标方向
         self.top_bar.refresh_theme_icon()
-        for widget in (self.top_bar, self.tab_bar, self.stage, self.event_list):
+        for widget in (self.top_bar, self.tab_bar, self.transport, self.event_list):
             widget.update()
         names = dict(system="跟随系统", light="浅色", dark="深色")
         self._set_message(f"界面主题已切换为「{names.get(mode, mode)}」。")
@@ -3488,21 +3653,18 @@ class MainWindow(WindowShell):
         self.btn_new_script.setEnabled(editing)
         # 回放/录制过程中禁用步骤编辑，避免改到正在执行的数据
         self.event_list.set_editing_enabled(editing)
-        self.page_library.btn_new.setEnabled(editing)
-        self.page_library.btn_rename.setEnabled(editing and self.page_library.selected_path() is not None)
-        self.page_library.btn_delete.setEnabled(editing and self.page_library.selected_path() is not None)
-        self.page_library.btn_load.setEnabled(editing and self.page_library.selected_path() is not None)
+        self.step_inspector.set_editing_enabled(editing)
+        # 脚本库：录制 / 回放期间关闭「点行即加载」与行内操作
+        self.page_library.set_editable(editing)
         # 「释放脚本」只在确实有已加载内容时可用
         self.page_library.btn_release.setEnabled(editing and has_content)
 
-        # 主舞台随五态换脸（唯一常驻动画 = 录制态呼吸点，暂停时停掉）
-        self.stage.set_state(state.value)
+        # 传输条随五态换脸（唯一常驻动画 = 录制态呼吸点，暂停时停掉）
+        self.transport.set_state(state.value)
         self.btn_pause_play.setText("继续回放" if state is State.PAUSED else "暂停回放")
 
-        if state is State.PAUSED:
-            self.btn_start_play.setText("继续回放")
-        else:
-            self.btn_start_play.setText("开始回放")
+        # 传输条上的回放钮恒定 92px 宽：暂停后改写成「▶ 继续」，其余时候「▶ 回放」
+        self.btn_start_play.setText("▶ 继续" if state is State.PAUSED else "▶ 回放")
         # 按键映射只在空闲时生效：录制/回放期间停用并松开按着的鼠标键
         self._apply_key_map_enabled()
         if hasattr(self, "page_keymap"):
@@ -3621,9 +3783,10 @@ class MainWindow(WindowShell):
         duration = ep.events_duration_ms(events) / 1000.0
         self.event_count_label.setText(f"{len(events)} 条事件 · {total} 步")
         # 初始化早期状态栏可能还没建完，取不到就跳过
-        dirty_label = getattr(self, "dirty_label", None)
-        if dirty_label is not None:
-            dirty_label.setVisible(self.is_dirty)
+        # 「未保存」徽标在顶栏（初始化早期顶栏可能还没建完，取不到就跳过）
+        top_bar = getattr(self, "top_bar", None)
+        if top_bar is not None:
+            top_bar.set_unsaved(self.is_dirty)
         # 「回放与脚本」页的镜像状态
         self.page_library.set_playing(self.state in (State.REPLAYING, State.PAUSED),
                                       self.state is State.PAUSED)
@@ -3634,35 +3797,21 @@ class MainWindow(WindowShell):
             self._current_script.name if self._current_script else "",
             len(self._current_events()), total, ep.events_duration_ms(events),
         )
-        # 二级编辑窗口标题跟随当前脚本（窗口开着时）
-        studio = getattr(self, "step_studio", None)
-        if studio is not None and studio.isVisible():
-            studio.set_script_name(
-                self._current_script.name if self._current_script
-                else getattr(self, "_script_name", ""))
-        # —— 主舞台：空闲摘要 / 回放进度环（§9 状态矩阵）——
+        # —— 传输条摘要：``空闲 · 7 步 · 00:01.48`` / ``回放中 · 步骤 3/7 · 第 1/5 轮`` ——
         if events:
-            self.stage.set_summary(f"脚本已就绪 · {total} 步 · {duration:.2f}s")
+            self.transport.set_summary(
+                f"{total} 步 · {ep.format_clock(ep.events_duration_ms(events))}")
         else:
-            self.stage.set_summary("未加载脚本 —— 开始录制或载入一个脚本")
-        progress = (index / total) if total else 0.0
+            self.transport.set_summary("未加载脚本")
         loop_mode = self.player.loop_mode
-        loop_sub = {"fixed": f"固定 {self.player.loop_count} 轮",
+        loop_sub = {"fixed": f"循环 {self.player.loop_count} 轮",
                     "infinite": "无限循环", "none": ""}.get(loop_mode, "")
+        replay_text = f"步骤 {index}/{total} · {mode_name}"
         if self.state in (State.REPLAYING, State.PAUSED):
-            round_main = self.player.loop_progress_text() or (
-                "回放中" if self.state is State.REPLAYING else "已暂停")
-        else:
-            round_main = loop_sub or "就绪"
-        cur_row = self.event_list.highlighted
-        if 0 <= cur_row < total:
-            cur_text = f"当前：{self._script_steps[cur_row].description}"
-        else:
-            cur_text = "当前：—"
-        self.stage.set_replay(
-            progress, round_main, loop_sub,
-            f"步骤 {index}/{total} · {mode_name}", cur_text,
-        )
+            replay_text += f" · {self.player.loop_progress_text() or loop_sub}"
+        elif loop_sub:
+            replay_text += f" · {loop_sub}"
+        self.transport.set_replay((index / total) if total else 0.0, replay_text, replay_text)
         self._refresh_hotkey_hint()
 
     def _refresh_hotkey_hint(self) -> None:
@@ -3714,8 +3863,8 @@ class MainWindow(WindowShell):
         if self._hotkey_failures:
             text += "　⚠ 部分热键注册失败，请到设置页修改"
         self.hotkey_label.setText(f"热键：{text}")
-        # 舞台空闲态两枚圆钮下方的小字跟随当前绑定
-        self.stage.set_hotkey_labels(key("record_start"), key("play_toggle"))
+        # 传输条录制 / 回放钮的提示跟随当前绑定
+        self.transport.set_hotkey_labels(key("record_start"), key("play_toggle"))
 
     def _refresh_sidebar_hints(self) -> None:
         """Tab 提示语跟随**当前绑定**，功能说明在前、热键在后（原侧边栏提示）。
@@ -3742,9 +3891,10 @@ class MainWindow(WindowShell):
                  if label(a)]
 
         self.tab_bar.btn_library.setToolTip(tip(
-            "回放与脚本", "选择脚本 · 循环设置 · 开始/停止回放", playback))
+            "脚本库", "浏览、加载、重命名、删除脚本文件", []))
         self.tab_bar.btn_record.setToolTip(tip(
-            "录制与步骤编辑", "录制 · 步骤列表 · 插入/编辑/批量操作", record))
+            "录制与步骤编辑", "录制 · 步骤列表 · 插入/编辑/批量操作",
+            record + playback))
         self.tab_bar.btn_quick.setToolTip(tip(
             "快捷输入", "把一段文本逐字符敲进当前输入框", quick))
 
@@ -3843,24 +3993,21 @@ class MainWindow(WindowShell):
         return bool(re.match(r"^录制-\d{8}-\d{6}$", name))
 
     def open_step_editor(self) -> None:
-        """打开二级窗口做精细编辑（主界面步骤区保留只读预览）。
+        """切到「步骤」页（步骤编辑就在这一页里，不再有二级窗口）。
 
-        非模态：编辑时主窗口的状态栏提示、舞台进度等照常工作，预览随
-        ``event_list.steps_changed`` 自动刷新。
+        保留这个方法名给外部入口 / 旧测试：现在它只是把用户带到步骤页，
+        并把焦点交给步骤列表。
         """
-        script_name = (self._current_script.name if self._current_script
-                       else getattr(self, "_script_name", ""))
-        self.step_studio.set_script_name(script_name or "")
-        self.step_studio.show()
-        self.step_studio.raise_()
-        self.step_studio.activateWindow()
+        self._show_page(PAGE_RECORD)
+        self.event_list.table.setFocus()
 
     def _show_page(self, index: int) -> None:
-        """切换主内容区页面并同步 Tab 高亮（设置/关于不占 Tab，全不选中）。"""
+        """切换主内容区页面并同步 Tab 高亮（关于不占 Tab，全不选中）。"""
         self.pages.setCurrentIndex(index)
         self.tab_bar.set_active({
             PAGE_SCRIPTS: "library", PAGE_RECORD: "record",
             PAGE_QUICK: "quick", PAGE_KEYMAP: "keymap",
+            PAGE_SETTINGS: "settings",
         }.get(index, ""))
         if index == PAGE_SETTINGS:
             self.page_settings.load_from_config(self.config)
@@ -4049,11 +4196,6 @@ class MainWindow(WindowShell):
             log.debug("关闭按键映射失败", exc_info=True)
         try:
             self.hotkeys.stop()
-        except Exception:  # pragma: no cover
-            pass
-        # 二级编辑窗口一并关闭（它是独立顶层窗口，不随主窗口自动隐藏）
-        try:
-            self.step_studio.close()
         except Exception:  # pragma: no cover
             pass
         self._save_window_geometry()

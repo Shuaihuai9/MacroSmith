@@ -1,16 +1,20 @@
-"""步骤编辑区 —— 步骤列表（表格）形态。
+"""步骤列表（方案三「工作台」的左栏）。
 
-    步骤编辑  共 7 步  [已选 3 步]   [类型▾][全选此类型][全选][反选] [续录脚本][保存]
-    ┌──────────────────────────────────────────────────────────────┐
-    │ ☐  1  鼠标移动  移动到 (100,200)（合并 5 帧）      00:00 → 00:01 │
-    │ ☐  2  鼠标点击  左键单击 @(760,468)                00:00 → 00:00 │
-    └──────────────────────────────────────────────────────────────┘
-    步骤 2 · 鼠标点击 — 左键单击 @(760,468) · 00:00 → 00:00   [编辑][删除][上移][下移]
+    共 N 步 · M 条事件                      [续录脚本] [保存] [＋ 插入新步骤]
+    ┌──────────────────────────────────────────────────────────────────┐
+    │ ☐  1  点击   左键单击 @(760,468)              00:00.12 → 00:00.30 │
+    │ ☐  2  移动   移动到 (100,200)（合并 5 帧）    00:00.30 → 00:00.30 │
+    └──────────────────────────────────────────────────────────────────┘
+    已选 3 步  [删除][上移][下移][拆成单击]        [全选][反选][清除选择][类型▾][全选此类型]
+    单击 = 选中并编辑 · 双击 = 试执行这步 · 框选 = 批量 · 悬停行尾出 ✎ ↑ ↓ ✕
 
-* 2026-12-21：按用户要求取消剪辑台（时间轴），回到步骤列表排序
-* 框选 / 拖拽交互逻辑按 v1.2.0 定下的那套恢复（见下）
-* 时间列统一显示「分:秒 → 分:秒」（如 ``00:01 → 00:02``）
-* 交互全部沿用 ``EventListWidget`` 的公开 API 与信号，主窗口接线不变
+* 2026-12-27（方案三第 2 份）：删掉「选中步骤详情卡」与常驻批量栏；批量操作收进
+  **底部批量条**（勾选 / 框选 ≥1 行才浮出）；鼠标悬停某行时行尾出现
+  ``✎ ↑ ↓ ✕``（编辑 / 上移 / 下移 / 删除，``row_action`` 信号按行发出）；
+  时间列显示为 ``分:秒``（``00:00.12 → 00:00.30``）；类型列只写文字、不带图标，列宽按最长文本自动算；0 步时给一句引导。
+  编辑参数本身在右侧共用编辑区（``ui/step_inspector.py``）完成，本列表只负责
+  「看 + 选 + 轻量行内操作」。
+* 时间列：<60s 用 ``x.xxs``，≥60s 用 ``m:ss.xx``。
 
 批量勾选四条路径，互不冲突（v1.2.0 定稿）：
 
@@ -29,9 +33,10 @@ from __future__ import annotations
 
 from typing import Any, Optional, Sequence
 
-from PySide6.QtCore import (QEvent, QModelIndex, QRectF, QSize, Qt, QTimer,
-                            Signal)
-from PySide6.QtGui import QColor, QFont, QKeySequence, QPainter, QShortcut
+from PySide6.QtCore import (QEvent, QModelIndex, QPointF, QRectF, QSize, Qt,
+                            QTimer, Signal)
+from PySide6.QtGui import (QColor, QFont, QFontMetrics, QKeySequence, QPainter,
+                            QShortcut)
 from PySide6.QtWidgets import (QAbstractItemView, QComboBox, QHBoxLayout,
                                QHeaderView, QLabel, QMenu, QPushButton,
                                QStyle, QStyledItemDelegate, QTableWidget,
@@ -51,6 +56,7 @@ COLUMN_COUNT = 5
 ROLE_CHECKED = Qt.UserRole + 1
 ROLE_CURRENT = Qt.UserRole + 2
 ROLE_FOCUS = Qt.UserRole + 3
+ROLE_HOVER = Qt.UserRole + 4
 
 #: 「按类型全选」下拉的条目（顺序即下拉中的显示顺序）
 KIND_CHOICES: tuple[tuple[str, str], ...] = (
@@ -62,9 +68,20 @@ KIND_CHOICES: tuple[tuple[str, str], ...] = (
     ("multi", "鼠标连击"),
 )
 
-#: 框选高亮色：比勾选行（#F7F9FF）明显、比「当前执行行」（ACCENT_LIGHT）浅一档，
-#: 保证「框选中 / 已勾选 / 正在执行」三种底色一眼能分开。
-_SELECTED_BG = "#E6EFFF"
+#: 类型列的短名（2026-12-27 用户要求：步骤上不带图标，只写文字）
+TYPE_NAMES: dict[str, str] = {
+    "move": "移动",
+    "click": "点击",
+    "multi": "连击",
+    "scroll": "滚轮",
+    "key": "按键",
+    "combo": "组合",
+}
+
+
+def type_text(step: Step) -> str:
+    """类型列文本：``"点击"`` 这种灰字短名（不带符号）。"""
+    return TYPE_NAMES.get(step.kind, step.kind_label)
 
 
 class _RowDelegate(QStyledItemDelegate):
@@ -75,11 +92,20 @@ class _RowDelegate(QStyledItemDelegate):
     必须在这里画，否则「当前执行到哪一步 / 框选了哪几行」在界面上看不出来。
     """
 
+    #: 悬停行行尾的操作图标（顺序 = 命中检测顺序）：编辑 / 上移 / 下移 / 删除
+    HOVER_OPS = (icons.ICON_EDIT, icons.ICON_ARROW_UP,
+                 icons.ICON_ARROW_DOWN, icons.ICON_TRASH)
+    OP_SIZE = 16
+    OP_GAP = 3
+    #: 录制 / 回放期间关闭：行尾不出操作图标（图标本身也点不动）
+    ops_enabled = True
+
     def paint(self, painter: QPainter, option, index: QModelIndex) -> None:
         row = index.row()
         checked = bool(index.data(ROLE_CHECKED))
         current = bool(index.data(ROLE_CURRENT))
         focused = bool(index.data(ROLE_FOCUS))
+        hovered = bool(index.data(ROLE_HOVER))
         # 框选产生的行选中态：必须在清掉 State_Selected 之前读出来，
         # 否则 Windows 原生样式会画一层蓝底 + 蓝色焦点框，和自绘配色打架。
         selected = bool(option.state & QStyle.State_Selected)
@@ -92,15 +118,18 @@ class _RowDelegate(QStyledItemDelegate):
         painter.setRenderHint(QPainter.Antialiasing, True)
 
         # ---------------- 行底色 ----------------
-        # 优先级：当前执行行 > 框选行 > 已勾选行 > 焦点行
+        # 优先级：当前执行行 > 框选行 > 已勾选行 > 悬停行 > 焦点行
+        # 全部取主题 token（styles.ROW_*），深浅主题各一套，不能写死浅色值。
         if current:
             base = QColor(styles.ACCENT_LIGHT)
         elif selected:
-            base = QColor(_SELECTED_BG)
+            base = QColor(styles.ROW_SELECTED)
         elif checked:
-            base = QColor("#F7F9FF")
+            base = QColor(styles.ROW_CHECKED)
+        elif hovered:
+            base = QColor(styles.ROW_HOVER)
         elif focused:
-            base = QColor("#F4F4F5")
+            base = QColor(styles.ROW_FOCUSED)
         else:
             base = QColor(styles.CARD)
         painter.fillRect(option.rect, base)
@@ -117,11 +146,67 @@ class _RowDelegate(QStyledItemDelegate):
 
         if index.column() == COL_CHECK:
             _draw_checkbox(painter, option.rect, checked)
+        elif index.column() == COL_TYPE:
+            self._draw_type(painter, option.rect, str(index.data(Qt.DisplayRole) or ""))
+        elif index.column() == COL_TIME and hovered and self.ops_enabled:
+            self._draw_time_with_ops(painter, option, index)
         else:
             text = index.data(Qt.DisplayRole)
             if text:
                 self._draw_text(painter, option, index, str(text))
         painter.restore()
+
+    @classmethod
+    def op_rect(cls, cell: QRectF, position: int) -> QRectF:
+        """第 ``position`` 个悬停操作图标在时间格内的矩形（靠左排列）。
+
+        图标画在时间格左半边（悬停时盖住起始时间，结束时间仍靠右可见），
+        所以时间列不必为图标预留宽度，「内容」列能多出约 70px。
+        """
+        start_x = cell.left() + 7
+        x = start_x + position * (cls.OP_SIZE + cls.OP_GAP)
+        y = cell.center().y() - cls.OP_SIZE / 2
+        return QRectF(x, y, cls.OP_SIZE, cls.OP_SIZE)
+
+    @classmethod
+    def op_at(cls, cell: QRectF, x: float) -> int:
+        """命中检测：坐标 ``x`` 落在第几个悬停操作上（-1 = 没点到）。"""
+        for position in range(len(cls.HOVER_OPS)):
+            if cls.op_rect(cell, position).contains(QPointF(x, cell.center().y())):
+                return position
+        return -1
+
+    @classmethod
+    def _draw_time_with_ops(cls, painter: QPainter, option, index: QModelIndex) -> None:
+        """时间列（悬停时）：左边画 ✎ ↑ ↓ ✕ 四个小图标，右边只留「→ 结束时间」。
+
+        图标盖住的是起始时间；鼠标移开后恢复完整的「起始 → 结束」。
+        结束时间始终靠右对齐，所以悬停进出时文字不会左右跳。
+        """
+        text = str(index.data(Qt.DisplayRole) or "")
+        arrow = text.find(" → ")
+        if arrow >= 0:
+            text = "→" + text[arrow + 2:]
+        cell = QRectF(option.rect)
+        text_rect = cell.adjusted(7, 0, -7, 0)
+        painter.setPen(QColor(styles.TEXT_SECONDARY))
+        font = painter.font()
+        font.setFamily("Consolas")
+        painter.setFont(font)
+        painter.drawText(text_rect, int(Qt.AlignVCenter | Qt.AlignRight), text)
+        for position, name in enumerate(cls.HOVER_OPS):
+            rect = cls.op_rect(cell, position)
+            icons.paint_icon(painter, name, rect, styles.TEXT_SECONDARY)
+
+    @staticmethod
+    def _draw_type(painter: QPainter, rect: QRectF, text: str) -> None:
+        """类型列：只有文字短名（弱提示色），整体居中，不靠颜色区分类型。"""
+        label = text
+        label_w = painter.fontMetrics().horizontalAdvance(label)
+        x = rect.left() + max(0.0, (rect.width() - label_w) / 2)
+        painter.setPen(QColor(styles.TEXT_MUTED))
+        painter.drawText(QRectF(x, rect.top(), max(1.0, label_w + 2), rect.height()),
+                         int(Qt.AlignVCenter | Qt.AlignLeft), label)
 
     @staticmethod
     def _draw_text(painter: QPainter, option, index: QModelIndex, text: str) -> None:
@@ -139,6 +224,9 @@ class _RowDelegate(QStyledItemDelegate):
         if col == COL_TIME:
             font.setFamily("Consolas")
         painter.setFont(font)
+        # 内容列是自适应拉伸的：窗口窄时放不下就打省略号（完整文字在 tooltip 里），
+        # 不能让文字画到格边界外被硬切——「移动到 (640,40(」这种断在半个字符上。
+        text = painter.fontMetrics().elidedText(text, Qt.ElideRight, int(rect.width()))
         painter.drawText(rect, int(align), text)
 
     def sizeHint(self, option, index) -> QSize:  # noqa: N802
@@ -182,6 +270,9 @@ class EventListWidget(QWidget):
     hint = Signal(str)                   # 给主窗口状态栏的一句提示
     steps_changed = Signal(list)         # 步骤列表整体变化（主界面只读预览同步用）
     highlight_changed = Signal(int)      # 当前执行行变化（主界面预览同步用）
+    focus_changed = Signal(int)           # 「选中行」变化（-1 = 没有选中；右侧编辑区跟着切）
+    insert_requested = Signal()          # 「＋ 插入新步骤」→ 右侧编辑区切到插入面板
+    row_action = Signal(str, int)        # 行内悬停操作：(edit / up / down / delete, 行号)
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -210,39 +301,17 @@ class EventListWidget(QWidget):
         card_layout.setContentsMargins(14, 8, 14, 8)
         card_layout.setSpacing(6)
 
-        # ---------------- 标题与批量工具栏 ----------------
+        # ---------------- 标题 + 插入 / 续录 / 保存 ----------------
         head = QHBoxLayout()
         head.setSpacing(8)
-        self.title = QLabel("步骤编辑")
+        self.title = QLabel("步骤")
         self.title.setObjectName("SectionTitle")
         head.addWidget(self.title)
 
         self.count_label = QLabel("共 0 步")
         self.count_label.setObjectName("Hint")
         head.addWidget(self.count_label)
-
-        self.selection_label = QLabel("")
-        self.selection_label.setObjectName("Badge")
-        self.selection_label.setVisible(False)
-        head.addWidget(self.selection_label)
         head.addStretch(1)
-
-        # 批量选择组（轻量幽灵按钮）
-        self.kind_combo = QComboBox(self)
-        self.kind_combo.setObjectName("KindFilter")
-        for kind, label in KIND_CHOICES:
-            self.kind_combo.addItem(label, kind)
-        self.kind_combo.setMinimumWidth(100)
-        self.kind_combo.setCursor(Qt.PointingHandCursor)
-        self.kind_combo.setToolTip("要批量勾选的步骤类型（鼠标移动 / 点击 / 滚轮 / 键盘 / 组合键 / 连击）")
-        head.addWidget(self.kind_combo)
-
-        self.btn_select_kind = self._tool_button(
-            "全选此类型", "先清空当前勾选，再勾选列表里所有该类型的步骤", ghost=True)
-        self.btn_select_all = self._tool_button("全选", "勾选全部步骤", ghost=True)
-        self.btn_invert = self._tool_button("反选", "反转当前勾选状态", ghost=True)
-        for btn in (self.btn_select_kind, self.btn_select_all, self.btn_invert):
-            head.addWidget(btn)
 
         # 续录脚本：从「···」更多面板移到步骤编辑按钮栏（用户 2026-12-18 要求）
         self.btn_append_record = self._tool_button(
@@ -253,6 +322,13 @@ class EventListWidget(QWidget):
         self.btn_save = self._tool_button("保存", "把编辑后的步骤序列写回脚本文件",
                                            icon_name=icons.ICON_SAVE, primary=True)
         head.addWidget(self.btn_save)
+
+        # 「＋ 插入新步骤」：主按钮放在列表头，点一下右侧编辑区就切到插入面板
+        self.btn_insert = QPushButton("＋ 插入新步骤")
+        self.btn_insert.setObjectName("PrimaryButton")
+        self.btn_insert.setCursor(Qt.PointingHandCursor)
+        self.btn_insert.setToolTip("在选中位置插入一个新步骤：选类型后直接在右侧编辑")
+        head.addWidget(self.btn_insert)
         card_layout.addLayout(head)
 
         # ---------------- 步骤列表（表格） ----------------
@@ -273,6 +349,10 @@ class EventListWidget(QWidget):
         self.table.setHorizontalScrollMode(QAbstractItemView.ScrollPerPixel)
         self.table.setVerticalScrollMode(QAbstractItemView.ScrollPerPixel)
         self.table.setContextMenuPolicy(Qt.CustomContextMenu)
+        # 悬停行底色：需要鼠标追踪（没有按键移动时也会收到 MouseMove）
+        self.table.setMouseTracking(True)
+        self.table.viewport().setMouseTracking(True)
+        self._hover_row = -1
         self.table.setToolTip(
             "按住左键拖过若干行 = 框选（行高亮并同步勾选）· 点复选框 = 切换该行勾选\n"
             "双击「时间」列编辑参数 · 双击其它列跳步执行该步骤 · 右键更多\n"
@@ -293,45 +373,81 @@ class EventListWidget(QWidget):
         header.setSectionResizeMode(COL_TIME, QHeaderView.Fixed)
         self.table.setColumnWidth(COL_CHECK, 34)
         self.table.setColumnWidth(COL_INDEX, 46)
-        self.table.setColumnWidth(COL_TYPE, 78)
-        self.table.setColumnWidth(COL_TIME, 156)
+        self.table.setColumnWidth(COL_TYPE, 58)
+        self.table.setColumnWidth(COL_TIME, 116)
         card_layout.addWidget(self.table, 1)
 
-        # ---------------- 选中步骤操作栏 ----------------
-        self.detail_card = QWidget(card)
-        self.detail_card.setObjectName("DetailCard")
-        self.detail_card.setFixedHeight(56)
-        detail_layout = QHBoxLayout(self.detail_card)
-        detail_layout.setContentsMargins(12, 0, 8, 0)
-        detail_layout.setSpacing(6)
+        # ---------------- 底部批量条（默认隐藏，勾选 ≥1 行才浮出）----------------
+        # 勾选是批量操作（删除 / 上移 / 下移 / 拆成单击）的临时状态，所有批量动作
+        # 都集中在这一条里，勾选一清空就整条收起（点空白或「清除选择」都会隐藏）。
+        self.batch_bar = QWidget(card)
+        self.batch_bar.setObjectName("BatchBar")
+        batch = QVBoxLayout(self.batch_bar)
+        batch.setContentsMargins(10, 6, 6, 6)
+        batch.setSpacing(4)
+        # 两行：单行放不下（需要 816px，列表卡片在默认窗口宽度下只有约 500px，
+        # 右端的控件会被切掉）。第一行 = 对选中步骤的动作，第二行 = 勾选辅助。
+        actions = QHBoxLayout()
+        actions.setContentsMargins(0, 0, 0, 0)
+        actions.setSpacing(6)
+        select = QHBoxLayout()
+        select.setContentsMargins(0, 0, 0, 0)
+        select.setSpacing(6)
+        batch.addLayout(actions)
+        batch.addLayout(select)
 
-        self.detail_label = QLabel("点选列表里的步骤查看详情", self.detail_card)
-        self.detail_label.setObjectName("DetailText")
-        self.detail_label.setTextFormat(Qt.PlainText)
-        detail_layout.addWidget(self.detail_label, 1)
+        self.selection_label = QLabel("已选 0 步")
+        self.selection_label.setObjectName("Badge")
+        actions.addWidget(self.selection_label)
 
-        self.btn_edit_step = IconActionButton(
-            icons.ICON_EDIT, "编辑这一步（双击时间列同效）", self.detail_card, 16)
-        self.btn_edit_step.setToolTip(
-            "修改这一步的参数、时间、长按与连击设置：\n"
-            "· 鼠标：单击/双击/三击/左中右键 + 坐标\n"
-            "· 键盘：改键；组合键可改修饰键与目标键\n"
-            "· 时间：起始时间 + 持续时长\n"
-            "· 高级：长按 / 无限连击\n"
-            "（也可在行上右键选择）")
-        self.btn_delete = IconActionButton(
-            icons.ICON_TRASH, "删除勾选 / 选中的步骤", self.detail_card, 16)
-        self.btn_up = IconActionButton(
-            icons.ICON_ARROW_UP, "把勾选的步骤整体上移一格", self.detail_card, 16)
-        self.btn_down = IconActionButton(
-            icons.ICON_ARROW_DOWN, "把勾选的步骤整体下移一格", self.detail_card, 16)
-        for btn in (self.btn_edit_step, self.btn_delete, self.btn_up, self.btn_down):
-            detail_layout.addWidget(btn)
-        card_layout.addWidget(self.detail_card)
+        self.btn_delete = self._tool_button("删除", "删除勾选的步骤", icon_name=icons.ICON_TRASH)
+        self.btn_up = self._tool_button("上移", "把勾选的步骤整体上移一格", icon_name=icons.ICON_ARROW_UP)
+        self.btn_down = self._tool_button("下移", "把勾选的步骤整体下移一格", icon_name=icons.ICON_ARROW_DOWN)
+        self.btn_split = self._tool_button("拆成单击", "把勾选里的连击步骤拆成 N 个独立单击（拆开后不会再被自动合并）")
+        self.btn_edit_step = self._tool_button("编辑", "编辑第一个勾选的步骤（双击时间列同效）", icon_name=icons.ICON_EDIT)
+        for btn in (self.btn_delete, self.btn_up, self.btn_down,
+                    self.btn_split, self.btn_edit_step):
+            actions.addWidget(btn)
+        actions.addStretch(1)
+
+        self.btn_select_all = self._tool_button("全选", "勾选全部步骤", ghost=True)
+        self.btn_invert = self._tool_button("反选", "反转当前勾选状态", ghost=True)
+        self.btn_clear = self._tool_button("清除选择", "取消所有勾选（批量条随之收起）", ghost=True)
+        self.kind_combo = QComboBox(card)
+        self.kind_combo.setObjectName("KindFilter")
+        for kind, label in KIND_CHOICES:
+            self.kind_combo.addItem(label, kind)
+        self.kind_combo.setMinimumWidth(92)
+        self.kind_combo.setCursor(Qt.PointingHandCursor)
+        self.kind_combo.setToolTip("要批量勾选的步骤类型（鼠标移动 / 点击 / 滚轮 / 键盘 / 组合键 / 连击）")
+        self.btn_select_kind = self._tool_button(
+            "全选此类型", "先清空当前勾选，再勾选列表里所有该类型的步骤", ghost=True)
+        for widget in (self.btn_select_all, self.btn_invert, self.btn_clear,
+                       self.kind_combo, self.btn_select_kind):
+            select.addWidget(widget)
+        select.addStretch(1)
+
+        card_layout.addWidget(self.batch_bar)
+        self.batch_bar.setVisible(False)
+
+        # ---------------- 空态引导（0 步时盖在表格区域上）----------------
+        self.empty_hint = QLabel(
+            "还没有步骤 —— 点右上角「＋ 插入新步骤」，或点上方「● 录制」录一段", self.table.viewport())
+        self.empty_hint.setObjectName("EmptyHint")
+        self.empty_hint.setAlignment(Qt.AlignCenter)
+        self.empty_hint.setAttribute(Qt.WA_TransparentForMouseEvents, True)
+        self.empty_hint.hide()
+
+        # ---------------- 底部操作提示 ----------------
+        self.footer_hint = QLabel(
+            "单击 = 选中并编辑 · 双击 = 试执行这步 · 框选 = 批量 · 悬停行尾出 ✎ ↑ ↓ ✕")
+        self.footer_hint.setObjectName("Hint")
+        card_layout.addWidget(self.footer_hint)
 
         layout.addWidget(card, 1)
 
         # ---------------- 信号接线 ----------------
+        self.btn_insert.clicked.connect(self.insert_requested.emit)
         self.btn_select_all.clicked.connect(self.select_all)
         self.btn_invert.clicked.connect(self.invert_selection)
         self.btn_select_kind.clicked.connect(self.select_by_kind)
@@ -342,6 +458,8 @@ class EventListWidget(QWidget):
         self.btn_append_record.clicked.connect(
             lambda: self.edit_requested.emit("append"))
         self.btn_edit_step.clicked.connect(self._emit_edit)
+        self.btn_clear.clicked.connect(self.clear_selection)
+        self.btn_split.clicked.connect(self._emit_split)
 
         self.table.cellClicked.connect(self._on_cell_clicked)
         # 框选：视图自己维护行选中态，这里把它翻译成复选框勾选
@@ -420,12 +538,26 @@ class EventListWidget(QWidget):
         """
         if watched is self.table.viewport():
             etype = event.type()
+            if etype == QEvent.Leave:
+                self._set_hover_row(-1)
+            elif etype == QEvent.MouseMove:
+                pos = event.position().toPoint()
+                self._set_hover_row(self.table.rowAt(pos.y()))
+                # 悬停行尾的 ✎ ↑ ↓ ✕ 上显示手型
+                over_op = (self._hover_op_at(pos) >= 0)
+                self.table.viewport().setCursor(
+                    Qt.PointingHandCursor if over_op else Qt.ArrowCursor)
             if etype not in (QEvent.MouseButtonPress, QEvent.MouseMove,
                              QEvent.MouseButtonRelease):
                 # 视口上还有绘制/滚动等一堆事件，别在这里碰鼠标 API
                 return super().eventFilter(watched, event)
             pos = event.position().toPoint()
             if etype == QEvent.MouseButtonPress and event.button() == Qt.LeftButton:
+                # 点在悬停行尾的操作图标上：执行并吞掉，不进入框选 / 选中逻辑
+                position = self._hover_op_at(pos)
+                if position >= 0:
+                    self._run_hover_op(self.table.rowAt(pos.y()), position)
+                    return True
                 self._drag_active = False
                 self._drag_just_ended = False
                 self._drag_press_pos = pos
@@ -446,6 +578,51 @@ class EventListWidget(QWidget):
             if self._handle_table_key(event):
                 return True
         return super().eventFilter(watched, event)
+
+    def _set_hover_row(self, row: int) -> None:
+        """更新悬停行（-1 = 无）；只重写新旧两行的标记，避免整表重绘。"""
+        if row == self._hover_row:
+            return
+        old, self._hover_row = self._hover_row, row
+        self._set_role(old, ROLE_HOVER, False)
+        self._set_role(row, ROLE_HOVER, row >= 0)
+
+    # ------------------------------------------------------------------
+    # 行内悬停操作（✎ 编辑 / ↑ 上移 / ↓ 下移 / ✕ 删除）
+    # ------------------------------------------------------------------
+    #: 悬停图标的顺序与 :meth:`row_action` 的动作名一一对应
+    HOVER_OP_ACTIONS = ("edit", "up", "down", "delete")
+
+    def _hover_op_at(self, pos) -> int:
+        """视口坐标 ``pos`` 落在第几个悬停操作图标上（-1 = 没点到）。"""
+        row = self.table.rowAt(pos.y())
+        if row < 0 or row != self._hover_row or not self._editing_enabled:
+            return -1
+        cell = QRectF(self.table.visualRect(self.table.model().index(row, COL_TIME)))
+        if not cell.contains(QPointF(pos)):
+            return -1
+        return _RowDelegate.op_at(cell, pos.x())
+
+    def _run_hover_op(self, row: int, position: int) -> None:
+        """执行第 ``row`` 行行尾的第 ``position`` 个操作（交给主窗口按行处理）。"""
+        if not self._editing_enabled or not (0 <= row < len(self._steps)):
+            return
+        action = self.HOVER_OP_ACTIONS[position]
+        self.set_focus_row(row)
+        self.row_action.emit(action, row)
+
+    def hover_op_rect(self, row: int, position: int) -> QRectF:
+        """第 ``row`` 行第 ``position`` 个悬停操作图标在**视口**里的矩形（测试用）。"""
+        cell = QRectF(self.table.visualRect(self.table.model().index(row, COL_TIME)))
+        return _RowDelegate.op_rect(cell, position)
+
+    def resizeEvent(self, event) -> None:  # noqa: N802 - Qt 命名
+        """空态引导铺满表格视口。"""
+        super().resizeEvent(event)
+        self._place_empty_hint()
+
+    def _place_empty_hint(self) -> None:
+        self.empty_hint.setGeometry(self.table.viewport().rect())
 
     def _handle_table_key(self, event) -> bool:
         """表格拿到焦点时的键盘操作：空格切换勾选、上下方向键移动焦点行。
@@ -574,6 +751,7 @@ class EventListWidget(QWidget):
         self._rebuild()
         self.steps_changed.emit(list(self._steps))
         self.highlight_changed.emit(-1)
+        self.focus_changed.emit(-1)
 
     def set_events(self, events: Sequence[dict[str, Any]],
                    steps: Optional[Sequence[Step]] = None) -> None:
@@ -590,6 +768,7 @@ class EventListWidget(QWidget):
         self._rebuild()
         self.steps_changed.emit([])
         self.highlight_changed.emit(-1)
+        self.focus_changed.emit(-1)
 
     def _reindex(self) -> None:
         """按当前顺序刷新步骤的显示序号。"""
@@ -620,14 +799,12 @@ class EventListWidget(QWidget):
 
     @staticmethod
     def _format_clock(ms: int) -> str:
-        """毫秒 → 「分:秒」文本（如 ``00:01``、``01:30``；超过 1 小时分钟数不截断）。"""
-        total_seconds = max(0, int(ms)) // 1000
-        minutes, seconds = divmod(total_seconds, 60)
-        return f"{minutes:02d}:{seconds:02d}"
+        """毫秒 → ``分:秒``（``00:00.12``）。全应用统一用这个格式。"""
+        return ep.format_clock(ms)
 
     @staticmethod
     def _format_step_time(step: Step) -> str:
-        """时间列显示：起始 → 结束，统一「分:秒 → 分:秒」（如 ``00:01 → 00:02``）。"""
+        """时间列显示：``00:00.12 → 00:00.30``（分:秒）。"""
         start = EventListWidget._format_clock(step.t_start)
         end_ms = max(int(step.t_start), int(step.t_end))
         end = EventListWidget._format_clock(end_ms)
@@ -685,8 +862,8 @@ class EventListWidget(QWidget):
         for target in (previous, self._focus_row):
             if 0 <= target < self.table.rowCount():
                 self._set_focus_data(target, target == self._focus_row)
-        self._update_detail()
         self._update_toolbar()
+        self.focus_changed.emit(self._focus_row)
 
     def select_all(self) -> None:
         self._checked = set(range(len(self._steps)))
@@ -789,7 +966,6 @@ class EventListWidget(QWidget):
             self._set_checked_data(row, row in self._checked)
         self.table.viewport().update()
         self._update_toolbar()
-        self._update_detail()
 
     # ==================================================================
     # 信号发出
@@ -806,6 +982,19 @@ class EventListWidget(QWidget):
             return
         self.edit_requested.emit("edit_step")
 
+    def _emit_split(self) -> None:
+        """请求把勾选里的连击步骤拆成独立单击（无连击时按钮本就不可见）。"""
+        if self.checked_count:
+            self.edit_requested.emit("split")
+
+    def _has_multi_checked(self) -> bool:
+        """勾选里是否包含可拆分的连击 / 多击步骤（决定「拆成单击」可见性）。"""
+        return any(
+            (self._steps[i].kind in ("multi", "click")
+             and (self._steps[i].click_count or 1) >= 2)
+            for i in self.checked_indices())
+
+
     def mode_row(self) -> int:
         """当前要操作的步骤行：优先勾选的第一行，其次焦点行。"""
         checked = self.checked_indices()
@@ -816,6 +1005,29 @@ class EventListWidget(QWidget):
     # ==================================================================
     # 刷新：表格 / 操作栏 / 按钮状态
     # ==================================================================
+    # ==================================================================
+    # 时间列宽度
+    # ==================================================================
+    def _time_column_width(self) -> int:
+        """时间列宽度 = 最长文本 + 两侧留白。
+
+        悬停操作（✎ ↑ ↓ ✕）画在本格左半边、盖住起始时间，不占列宽；
+        结束时间靠右对齐，所以悬停进出时文字不会左右跳动。
+        """
+        font = QFont(self.table.font())
+        font.setFamily("Consolas")
+        metrics = QFontMetrics(font)
+        widest = 0
+        for step in self._steps:
+            widest = max(widest, metrics.horizontalAdvance(self._format_step_time(step)))
+        if widest == 0:
+            widest = metrics.horizontalAdvance("00:00.00 → 00:00.00")
+        return widest + 22
+
+    def _update_time_column_width(self) -> None:
+        """按最长时间文本重算时间列宽（不再用死值 116px）。"""
+        self.table.setColumnWidth(COL_TIME, self._time_column_width())
+
     def _rebuild(self) -> None:
         """按当前步骤重建表格行。"""
         self.table.setUpdatesEnabled(False)
@@ -826,18 +1038,28 @@ class EventListWidget(QWidget):
             if self._current_row >= len(self._steps):
                 self._current_row = -1
             self._refresh_check_column()
+            # 行是重建的，悬停标记要补回去（否则要再动一下鼠标才恢复）
+            if not (0 <= self._hover_row < len(self._steps)):
+                self._hover_row = -1
+            self._set_role(self._hover_row, ROLE_HOVER, True)
         finally:
             self.table.setUpdatesEnabled(True)
 
-        self.count_label.setText(f"共 {len(self._steps)} 步")
-        self._update_detail()
+        event_count = sum(int(step.event_count) for step in self._steps)
+        self.count_label.setText(f"共 {len(self._steps)} 步 · {event_count} 条事件")
+        self._update_time_column_width()
+        self._update_empty_hint()
         self._update_toolbar()
+
+    def _update_empty_hint(self) -> None:
+        """空态引导：列表一行都没有时盖在表格区域上。"""
+        self.empty_hint.setVisible(not self._steps)
 
     def _fill_row(self, row: int, step: Step) -> None:
         values = (
             "",                                  # 复选框由代理绘制
             str(row + 1),
-            step.kind_label,
+            type_text(step),
             self.describe_step(step),
             self._format_step_time(step),
         )
@@ -847,6 +1069,7 @@ class EventListWidget(QWidget):
                 item.setTextAlignment(Qt.AlignRight | Qt.AlignVCenter)
             elif col == COL_TYPE:
                 item.setTextAlignment(Qt.AlignCenter)
+                item.setToolTip(step.kind_label)
             elif col == COL_TIME:
                 item.setTextAlignment(Qt.AlignRight | Qt.AlignVCenter)
                 font = QFont(item.font())
@@ -868,9 +1091,11 @@ class EventListWidget(QWidget):
         self._set_focus_data(row, row == self._focus_row)
 
     def _set_checked_data(self, row: int, checked: bool) -> None:
-        item = self.table.item(row, COL_CHECK)
-        if item is not None:
-            item.setData(ROLE_CHECKED, checked)
+        """把「已勾选」标记写到整行（代理按格读取，只写复选框格会让行底色断开）。"""
+        for col in range(COLUMN_COUNT):
+            item = self.table.item(row, col)
+            if item is not None:
+                item.setData(ROLE_CHECKED, checked)
 
     def _refresh_check_column(self) -> None:
         """只刷新复选框列与当前行的数据（比重建整表快）。"""
@@ -895,39 +1120,30 @@ class EventListWidget(QWidget):
                 item.setData(role, value)
         self.table.viewport().update()
 
-    def _update_detail(self) -> None:
-        """刷新底部操作栏（选中 / 勾选中的那一步）。"""
-        row = self.mode_row()
-        if not (0 <= row < len(self._steps)):
-            self.detail_label.setText("点选列表里的步骤查看详情（双击编辑 · 右键更多）")
-            return
-        step = self._steps[row]
-        rows = self.checked_indices()
-        prefix = f"已选 {len(rows)} 步 · " if len(rows) > 1 else ""
-        self.detail_label.setText(
-            f"{prefix}步骤 {row + 1} · {step.kind_label} — "
-            f"{self.describe_step(step)} · {self._format_step_time(step)}")
-
     def _update_toolbar(self) -> None:
+        """刷新底部批量条：勾选 ≥1 行才显示，并同步每个批量按钮的可用性。"""
         has_steps = bool(self._steps)
         count = self.checked_count
         editing = self._editing_enabled
         self.btn_select_all.setEnabled(editing and has_steps and count < len(self._steps))
         self.btn_invert.setEnabled(editing and has_steps)
+        self.btn_clear.setEnabled(editing and count > 0)
         self.kind_combo.setEnabled(editing and has_steps)
         self.btn_select_kind.setEnabled(editing and has_steps)
         self.btn_delete.setEnabled(editing and count > 0)
         self.btn_up.setEnabled(editing and count > 0)
         self.btn_down.setEnabled(editing and count > 0)
+        self.btn_split.setEnabled(editing and self._has_multi_checked())
         self.btn_append_record.setEnabled(editing and has_steps)
         self.btn_save.setEnabled(editing and has_steps)
         self.btn_edit_step.setEnabled(editing and has_steps and self.mode_row() >= 0)
+        self.btn_insert.setEnabled(editing)
 
+        # 批量条只在有勾选时浮出；「拆成单击」只在勾选里含连击时露脸
+        self.batch_bar.setVisible(editing and count > 0)
+        self.btn_split.setVisible(self._has_multi_checked())
         if count:
             self.selection_label.setText(f"已选 {count} 步")
-            self.selection_label.setVisible(True)
-        else:
-            self.selection_label.setVisible(False)
         self.selection_changed.emit(count)
 
     # ==================================================================
@@ -963,15 +1179,16 @@ class EventListWidget(QWidget):
     def set_editing_enabled(self, enabled: bool) -> None:
         """录制/回放过程中禁用编辑动作，避免中途改到正在执行的数据。"""
         self._editing_enabled = enabled
+        self._delegate.ops_enabled = bool(enabled)
         if not enabled:
             # 录制/回放中不允许出现「框选高亮」，否则看起来像可编辑状态
             self._drag_active = False
             self._clear_table_selection()
         for button in (self.btn_select_all, self.btn_invert,
-                       self.btn_select_kind, self.kind_combo,
+                       self.btn_clear, self.btn_select_kind, self.kind_combo,
                        self.btn_delete, self.btn_up, self.btn_down,
-                       self.btn_save, self.btn_edit_step,
-                       self.btn_append_record):
+                       self.btn_split, self.btn_save, self.btn_edit_step,
+                       self.btn_insert, self.btn_append_record):
             button.setEnabled(enabled)
         if enabled:
             self._update_toolbar()

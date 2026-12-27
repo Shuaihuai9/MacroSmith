@@ -6,7 +6,13 @@
 * ``screenshot-record.png``   录制与步骤编辑器（模式一，带勾选）
 * ``screenshot-steps.png``    模式二单步 + 当前执行行高亮
 * ``screenshot-library.png``  脚本库（列表 + 预览）
-* ``screenshot-settings.png`` 设置页
+* ``screenshot-settings.png`` 设置页（四张卡片）
+* ``screenshot-step-form.png`` 步骤页右侧属性面板（改某一步的参数）
+* ``screenshot-keymap.png``   按键映射页（窗口列表 + 映射明细）
+* ``screenshot-quick.png``    快捷输入页（总开关 + 密码槽 + 敲击细节）
+
+在**真实平台**跑（不要设 ``QT_QPA_PLATFORM=offscreen``：离屏下 Qt 常枚举不到
+中文字体，截出来是方块）。运行时会有一个窗口闪几秒。
 """
 
 from __future__ import annotations
@@ -23,9 +29,10 @@ from PySide6.QtWidgets import QApplication  # noqa: E402
 
 from core import event_parser as ep  # noqa: E402
 from core.config import Config  # noqa: E402
+from core import key_map as km  # noqa: E402
 from ui import styles  # noqa: E402
 from ui.main_window import (PAGE_RECORD, PAGE_SCRIPTS,  # noqa: E402
-                            PAGE_SETTINGS, MainWindow)
+                            PAGE_KEYMAP, PAGE_QUICK, PAGE_SETTINGS, MainWindow)
 from utils.win_utils import enable_dpi_awareness  # noqa: E402
 
 OUT_DIR = Path(__file__).resolve().parent.parent / "docs"
@@ -172,6 +179,54 @@ def main() -> int:
         window.page_library.set_round("第 2 / 5 轮")
         window._set_message("循环回放：固定 5 轮，正在执行第 2 轮。F7 暂停 / F8 停止依然有效。")
 
+    def shot_form() -> None:
+        """「步骤」页：右侧属性面板显示第 3 步的表单（改参数就在这里，不再弹窗）。"""
+        window._show_page(PAGE_RECORD)
+        window.event_list.set_checked([])
+        window.event_list.set_focus_row(2)
+        window._set_message("点左侧任意一步，右侧直接改动作、坐标、起始与持续；"
+                            "改完立即生效，记得点「保存」写回脚本。")
+
+    def shot_keymap() -> None:
+        """「按键映射」页：造一个带 5 条映射的窗口，展示四种动作形态。"""
+        page = window.page_keymap
+        window._show_page(PAGE_KEYMAP)
+        page.set_target_text("订单录入系统 - 工作簿")
+        page.set_enabled(True)
+        # 左侧窗口列表：造三个「窗口 → N 条映射」，当前那个高亮
+        page.set_map_entries([
+            km.MapEntry(stem="order", path=tmp / "order.json", exe="excel.exe",
+                        title="订单录入系统 - 工作簿", count=5,
+                        name="订单录入"),
+            km.MapEntry(stem="erp", path=tmp / "erp.json", exe="erp.exe",
+                        title="ERP 系统 - 主界面", count=2),
+            km.MapEntry(stem="browser", path=tmp / "browser.json",
+                        exe="chrome.exe", title="审批平台 - Google Chrome", count=8),
+        ], current_stem="order")
+        page.set_mappings([
+            km.KeyMapping(key="q", kind=km.KIND_CLICK, x=0.18, y=0.32),
+            km.KeyMapping(key="w", kind=km.KIND_CLICK, x=0.52, y=0.71, clicks=2),
+            km.KeyMapping(key="e", kind=km.KIND_HOLD, x=0.40, y=0.18,
+                          duration_ms=800, note="长按拖出菜单"),
+            km.KeyMapping(key="r", kind=km.KIND_SCROLL, x=0.75, y=0.60, amount=-3),
+            km.KeyMapping(key="ctrl+j", kind=km.KIND_COMBO, combo="ctrl+alt+v"),
+        ])
+        page.set_conflicts([])
+        page.set_status("已启用：切到这个窗口后，按上表的键就会在窗口里执行对应动作。")
+
+    def shot_quick() -> None:
+        """「快捷输入」页：总开关打开、第 1 个密码槽已设置。"""
+        page = window.page_quick
+        window._show_page(PAGE_QUICK)
+        page.chk_enabled.setChecked(True)
+        page.chk_paste.setChecked(True)
+        page.edit_paste.set_token("f1")
+        page._pwd_edits["pwd_1"].setText("Tr@de2026")
+        page._edits["quick_pwd_1"].set_token("f2")
+        page.refresh_hotkey_summary()      # 标题旁的摘要跟着实际绑定的键走
+        window._set_message("把密码直接敲进密码框，不经过剪贴板；"
+                            "停用后这些键回归原功能。")
+
     def shot_settings() -> None:
         """「设置」页：让「快捷键方案」这一栏有内容可看。
 
@@ -200,16 +255,23 @@ def main() -> int:
 
         return inner
 
+    # 每一步之间留足间隔：后一个动作不能盖住前一个（否则截到的是别的页面）
     schedule = [
         (300, shot_record),
-        (600, grab("screenshot-record.png")),
-        (800, shot_steps),
-        (1100, grab("screenshot-steps.png")),
-        (1300, shot_library),
-        (1700, grab("screenshot-library.png")),
-        (1900, shot_settings),
-        (2300, grab("screenshot-settings.png")),
-        (2500, app.quit),
+        (700, grab("screenshot-record.png")),
+        (900, shot_steps),
+        (1300, grab("screenshot-steps.png")),
+        (1500, shot_form),
+        (1900, grab("screenshot-step-form.png")),
+        (2100, shot_library),
+        (2500, grab("screenshot-library.png")),
+        (2700, shot_keymap),
+        (3100, grab("screenshot-keymap.png")),
+        (3300, shot_quick),
+        (3700, grab("screenshot-quick.png")),
+        (3900, shot_settings),
+        (4300, grab("screenshot-settings.png")),
+        (4500, app.quit),
     ]
     for delay, callback in schedule:
         QTimer.singleShot(delay, callback)

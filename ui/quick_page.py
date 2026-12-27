@@ -1,9 +1,21 @@
-"""快捷输入页（独立一级页面）。
+"""快捷输入页（独立一级页面，方案三「工作台」第 8 份）。
+
+布局::
+
+    ┌ 快捷输入   F1 / F2 由宏匠接管                          总开关 [已启用] ┐
+    │ ☑ 敲入剪贴板文本                                              [ F1          ] │
+    │   快捷密码 1  [●●●●●●●●] [显示]                         [ F2          ] │
+    │   快捷密码 2  [●●●●●●●●] [显示]                         [未设置（不占键）]│
+    └──────────────────────────────────────────────────────────────────────────┘
+    ┌ 敲击细节                                                                   ┐
+    │   ☑ 敲字前先点一下左键    输入通道 [自动（推荐） ▾]    字符间隔 [ 8] 毫秒     │
+    └──────────────────────────────────────────────────────────────────────────┘
+                                                     当前：已关闭        [保存快捷输入]
 
 为什么从「设置」里拆出来
 ------------------------
-这个功能有自己的热键（F1–F4）、自己的保存按钮、自己的开关键，占的篇幅比
-设置页里其它所有选项加起来还多。混在设置页里有两个实际问题：
+这个功能有自己的热键、自己的保存按钮、自己的开关键，占的篇幅比设置页里其它所有
+选项加起来还多。混在设置页里有两个实际问题：
 
 1. 用户为了改一个密码，要先在设置页里滚半天找；
 2. 「保存设置」和「保存快捷输入」两个按钮都能存同一批字段，用户永远搞不清
@@ -15,18 +27,20 @@
 ----------------------------
 F1–F4 在多数软件里本来另有用途（F1 帮助、F2 重命名）。默认开着就等于抢键，
 用户第一次会觉得「键盘坏了」。所以 ``quick_input.enabled`` 出厂为 ``False``，
-用户在本页**手动勾选一次**之后才写进配置、一直保持——那一次勾选是明示同意。
+用户在本页**手动打开一次**之后才写进配置、一直保持——那一次是明示同意。
 """
 
 from __future__ import annotations
 
-from PySide6.QtCore import Qt, Signal
-from PySide6.QtWidgets import (QCheckBox, QComboBox, QGroupBox, QHBoxLayout,
+from PySide6.QtCore import QSize, Qt, Signal
+from PySide6.QtWidgets import (QCheckBox, QComboBox, QFrame, QHBoxLayout,
                                QLabel, QLineEdit, QPushButton, QScrollArea,
                                QVBoxLayout, QWidget)
 
 from core.config import QUICK_PASSWORD_SLOTS
-from ui import styles
+from ui import icons, styles
+from ui.event_list import _make_icon
+from ui.toggle_button import ToggleButton
 from ui.settings import HotkeyEdit
 from ui.spin_box import NumberField
 
@@ -45,13 +59,16 @@ QUICK_METHOD_ITEMS: tuple[tuple[str, str], ...] = (
     ("窗口消息（WM_CHAR）", "message"),
 )
 
+#: 没绑热键时热键框里的占位文字
+EMPTY_KEY_TEXT = "未设置（不占键）"
+
 
 class QuickInputPage(QWidget):
-    """快捷输入：总开关 + F1 剪贴板 + 三个密码槽 + 通道/间隔/补点击。"""
+    """快捷输入：两张卡片——「快捷输入」（总开关 + 热键 + 密码）与「敲击细节」。"""
 
     #: 用户点了「保存快捷输入」：payload 见 :meth:`values`
     save_requested = Signal(dict)
-    #: 总开关被勾选/取消：**立即生效并落盘**，不必等保存按钮
+    #: 总开关被打开 / 关闭：**立即生效并落盘**，不必等保存按钮
     #: （否则「我明明开了，重启又关了」是必然发生的困惑）
     enabled_toggled = Signal(bool)
     #: 某个热键框被改了（动作名）：主窗口据此在第一次改键时另存为新方案
@@ -67,19 +84,9 @@ class QuickInputPage(QWidget):
         self._edits: dict[str, HotkeyEdit] = {}
 
         outer = QVBoxLayout(self)
-        outer.setContentsMargins(styles.CONTENT_MARGIN, 14, styles.CONTENT_MARGIN, 14)
-        outer.setSpacing(10)
-
-        title = QLabel("快捷输入")
-        title.setObjectName("CardTitle")
-        outer.addWidget(title)
-
-        hint = QLabel(
-            "按一个热键，把一段文本逐字符「敲」进当前获得焦点的输入框——"
-            "不经过剪贴板，密码框、远程桌面、禁止粘贴的输入框都能收到。")
-        hint.setObjectName("Hint")
-        hint.setWordWrap(True)
-        outer.addWidget(hint)
+        outer.setContentsMargins(styles.CONTENT_MARGIN, 12, styles.CONTENT_MARGIN,
+                                 styles.CONTENT_MARGIN)
+        outer.setSpacing(styles.CARD_SPACING)
 
         scroll = QScrollArea(self)
         scroll.setWidgetResizable(True)
@@ -91,12 +98,9 @@ class QuickInputPage(QWidget):
 
         layout = QVBoxLayout(inner)
         layout.setContentsMargins(0, 0, 6, 0)
-        layout.setSpacing(12)
-
-        layout.addWidget(self._build_switch_group())
-        layout.addWidget(self._build_paste_group())
-        layout.addWidget(self._build_password_group())
-        layout.addWidget(self._build_advanced_group())
+        layout.setSpacing(styles.CARD_SPACING)
+        layout.addWidget(self._build_main_card())
+        layout.addWidget(self._build_detail_card())
         layout.addStretch(1)
 
         # 底部操作条
@@ -106,8 +110,9 @@ class QuickInputPage(QWidget):
         buttons.addWidget(self.lbl_state, 1)
         self.btn_save = QPushButton("保存快捷输入")
         self.btn_save.setObjectName("PrimaryButton")
+        self.btn_save.setCursor(Qt.PointingHandCursor)
         self.btn_save.setToolTip(
-            "保存热键、密码与开关。密码用 Windows DPAPI + 附加熵加密后写入\n"
+            "保存热键、密码与敲击细节。密码用 Windows DPAPI + 附加熵加密后写入\n"
             "配置文件：只有宏匠自己解得到明文，别的程序读到密文也解不开。")
         self.btn_save.clicked.connect(
             lambda: self.save_requested.emit(self.values()))
@@ -120,113 +125,121 @@ class QuickInputPage(QWidget):
     # ==================================================================
     # 构建
     # ==================================================================
-    def _build_switch_group(self) -> QGroupBox:
-        group = QGroupBox("总开关")
-        box = QVBoxLayout(group)
-        box.setContentsMargins(10, 8, 10, 8)
-        box.setSpacing(8)
+    @staticmethod
+    def _card(title: str) -> tuple[QWidget, QVBoxLayout]:
+        card = QWidget()
+        card.setObjectName("Card")
+        head = QHBoxLayout()
+        head.setSpacing(8)
+        label = QLabel(title, card)
+        label.setObjectName("CardTitle")
+        head.addWidget(label)
+        box = QVBoxLayout(card)
+        box.setContentsMargins(14, 12, 14, 12)
+        box.setSpacing(10)
+        box.addLayout(head)
+        return card, box
 
-        self.chk_enabled = QCheckBox("启用快捷输入")
+    def _build_main_card(self) -> QWidget:
+        """卡 1「快捷输入」：标题行带总开关两段；下面是剪贴板一行 + 三个密码槽。"""
+        card, box = self._card("快捷输入")
+        head = box.itemAt(0).layout()
+
+        # 总开关的状态与信号仍走隐藏的 chk_enabled（外部 API 不变）；
+        # 右上角那一个「已启用 / 已停用」按钮只是它的外壳。
+        self.chk_enabled = QCheckBox("启用快捷输入", card)
         self.chk_enabled.setToolTip(
             "按下热键时，把文本逐字符「敲」进当前获得焦点的输入框。\n"
             "走模拟键盘输入（SendInput），不经过剪贴板。\n\n"
             "默认关闭：F1–F4 在多数软件里本来另有用途，\n"
             "开启后这些键在宏匠运行期间会被独占。")
-        # 立即生效：勾上就落盘并注册热键，不等「保存」
+        # 立即生效：打开就落盘并注册热键，不等「保存」
         self.chk_enabled.toggled.connect(self._on_enabled_toggled)
-        box.addWidget(self.chk_enabled)
+        self.chk_enabled.setVisible(False)
+
+        self.lbl_summary = QLabel("", card)
+        self.lbl_summary.setObjectName("Hint")
+        head.addWidget(self.lbl_summary)
+        head.addStretch(1)
+        caption = QLabel("总开关", card)
+        caption.setObjectName("Muted")
+        head.addWidget(caption)
+        self.switch_enabled = ToggleButton(card)
+        self.switch_enabled.setToolTip(self.chk_enabled.toolTip())
+        self.switch_enabled.changed.connect(
+            lambda index: self.chk_enabled.setChecked(index == 1))
+        head.addWidget(self.switch_enabled)
 
         self.lbl_first_run = QLabel(
-            "首次使用请先勾选上面的开关：勾选即生效、并一直保持。"
-            "没勾选时这里设的键完全是普通按键，宏匠不会占用它们。")
+            "首次使用请先打开右上角的总开关：打开即生效、并一直保持。"
+            "没打开时这里设的键完全是普通按键，宏匠不会占用它们。", card)
         self.lbl_first_run.setObjectName("Hint")
         self.lbl_first_run.setWordWrap(True)
         box.addWidget(self.lbl_first_run)
+
+        # ---- 敲入剪贴板文本 ----
+        paste_row = QHBoxLayout()
+        paste_row.setSpacing(10)
+        self.chk_paste = QCheckBox("敲入剪贴板文本", card)
+        self.chk_paste.setToolTip(
+            "读取系统剪贴板里的文本，逐字符敲进当前焦点窗口。\n"
+            "好处是不改动、不消耗剪贴板，也不需要目标程序支持粘贴。")
+        # 勾掉「敲剪贴板」后它就不占键了，摘要文案要跟着变
+        self.chk_paste.toggled.connect(lambda _checked: self.refresh_hotkey_summary())
+        paste_row.addWidget(self.chk_paste)
+        paste_row.addStretch(1)
+        # ★ 剪贴板键**不再是固定 F1**（用户 2026-11-13 要求）：
+        # 它和三个密码槽一样可改，留空 = 这个功能没有热键。
+        self.edit_paste = self._hotkey_field(
+            "quick_paste", "敲入剪贴板的热键（点击后按键即改；留空则该功能不用热键）",
+            card)
+        paste_row.addWidget(self.edit_paste)
+        box.addLayout(paste_row)
+
+        box.addWidget(self._divider(card))
+
+        # ---- 快捷密码 1 / 2 / 3 ----
+        for index, slot in enumerate(QUICK_PASSWORD_SLOTS, start=1):
+            box.addWidget(self._build_password_row(index, slot, card))
 
         guide = QLabel(
             "· 只敲英文字母、数字和半角符号；中文、全角标点与 Emoji 会被丢弃"
             "（密码、验证码、邮箱、URL 都在这个范围内）。\n"
             "· 不受输入法、键盘布局与 CapsLock 影响：敲进去的就是你填的字符。\n"
-            "· 录制期间自动失效：热键与敲出的字符都不会进入脚本。")
-        guide.setObjectName("Hint")
+            "· 槽留空或热键未设置，则不占键；密码以 DPAPI + 附加熵加密保存，"
+            "只有宏匠能解出明文。\n"
+            "· 录制期间自动失效：热键与敲出的字符都不会进入脚本。", card)
+        guide.setObjectName("Muted")
         guide.setWordWrap(True)
         box.addWidget(guide)
-        return group
+        return card
 
-    def _build_paste_group(self) -> QGroupBox:
-        group = QGroupBox("剪贴板")
-        box = QVBoxLayout(group)
-        box.setContentsMargins(10, 8, 10, 8)
-        box.setSpacing(6)
-
-        row = QWidget()
-        lay = QHBoxLayout(row)
-        lay.setContentsMargins(0, 0, 0, 0)
-        lay.setSpacing(10)
-        self.chk_paste = QCheckBox("敲入剪贴板内容")
-        self.chk_paste.setToolTip(
-            "读取系统剪贴板里的文本，逐字符敲进当前焦点窗口。\n"
-            "好处是不改动、不消耗剪贴板，也不需要目标程序支持粘贴。")
-        lay.addWidget(self.chk_paste)
-        # 勾掉「敲剪贴板」后它就不占键了，总开关文案要跟着变
-        self.chk_paste.toggled.connect(lambda _checked: self.refresh_hotkey_summary())
-
-        # ★ 剪贴板键**不再是固定 F1**（用户 2026-11-13 要求）：
-        # 它和三个密码槽一样可改，留空 = 这个功能没有热键。
-        self.edit_paste = HotkeyEdit("", row)
-        self.edit_paste.setToolTip("敲入剪贴板的热键（点击后按键即改；留空则该功能不用热键）")
-        self.edit_paste.key_captured.connect(
-            lambda _token: self.hotkey_edited.emit("quick_paste"))
-        self._edits["quick_paste"] = self.edit_paste
-
-        hint = QLabel("热键")
-        hint.setObjectName("Muted")
-        lay.addWidget(hint)
-        lay.addWidget(self.edit_paste)
-        lay.addStretch(1)
-        box.addWidget(row)
-        return group
-
-    def _build_password_group(self) -> QGroupBox:
-        group = QGroupBox("快捷密码")
-        box = QVBoxLayout(group)
-        box.setContentsMargins(10, 8, 10, 8)
-        box.setSpacing(8)
-
-        tip = QLabel(
-            "每个槽一段文本 + 一个热键；槽留空则该热键不占用。"
-            "密码以 DPAPI + 附加熵加密保存，只有宏匠能解出明文。")
-        tip.setObjectName("Hint")
-        tip.setWordWrap(True)
-        box.addWidget(tip)
-
-        for index, slot in enumerate(QUICK_PASSWORD_SLOTS, start=1):
-            box.addWidget(self._build_password_row(index, slot))
-        return group
-
-    def _build_password_row(self, index: int, slot: str) -> QWidget:
-        """一行密码槽：``密码 N [密文框] [显示] 热键 [F2]``。"""
-        row = QWidget()
+    def _build_password_row(self, index: int, slot: str, parent: QWidget) -> QWidget:
+        """一行密码槽：``快捷密码 N [密文框] [显示] [热键框]``。"""
+        row = QWidget(parent)
         layout = QHBoxLayout(row)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(8)
 
-        label = QLabel(f"密码 {index}")
-        label.setFixedWidth(52)
+        label = QLabel(f"快捷密码 {index}", row)
+        label.setFixedWidth(76)
         layout.addWidget(label)
 
-        edit = QLineEdit()
+        edit = QLineEdit(row)
         edit.setEchoMode(QLineEdit.Password)
-        edit.setPlaceholderText("留空则不启用该热键")
+        edit.setPlaceholderText("留空则不启用该槽")
         edit.setToolTip("按对应热键时逐字符敲入这段文本（只能用 ASCII 字符）")
         self._pwd_edits[slot] = edit
         layout.addWidget(edit, 1)
 
-        eye = QPushButton("显示")
+        eye = QPushButton("显示", row)
         eye.setObjectName("GhostButton")
         eye.setCheckable(True)
-        eye.setFixedWidth(56)
+        eye.setFixedWidth(76)
+        eye.setCursor(Qt.PointingHandCursor)
         eye.setToolTip("临时切换明文/密文显示")
+        eye.setIcon(_make_icon(icons.ICON_EYE, styles.ICON_ON_GHOST))
+        eye.setIconSize(QSize(15, 15))
 
         def toggle(checked: bool, field: QLineEdit = edit, button=eye) -> None:
             field.setEchoMode(QLineEdit.Normal if checked else QLineEdit.Password)
@@ -236,45 +249,38 @@ class QuickInputPage(QWidget):
         self._eye_buttons[slot] = eye
         layout.addWidget(eye)
 
-        hotkey = HotkeyEdit("", row)
-        hotkey.setToolTip(f"敲入密码 {index} 的热键，点击后按键即可改；留空则该槽不用热键")
-        hotkey.key_captured.connect(
-            lambda _token, a=f"quick_pwd_{index}": self.hotkey_edited.emit(a))
-        self._edits[f"quick_pwd_{index}"] = hotkey
-        hint = QLabel("热键")
-        hint.setObjectName("Muted")
-        layout.addWidget(hint)
-        layout.addWidget(hotkey)
+        layout.addWidget(self._hotkey_field(
+            f"quick_pwd_{index}",
+            f"敲入密码 {index} 的热键，点击后按键即可改；留空则该槽不用热键", row))
         return row
 
-    def _build_advanced_group(self) -> QGroupBox:
-        group = QGroupBox("敲击细节")
-        box = QVBoxLayout(group)
-        box.setContentsMargins(10, 8, 10, 8)
-        box.setSpacing(8)
+    def _hotkey_field(self, action: str, tooltip: str, parent: QWidget) -> HotkeyEdit:
+        """本页的热键框：统一占位文字「未设置（不占键）」+ 宽度。"""
+        hotkey = HotkeyEdit("", parent)
+        hotkey.setPlaceholderText(EMPTY_KEY_TEXT)
+        hotkey.setToolTip(tooltip)
+        hotkey.setMinimumWidth(150)
+        hotkey.key_captured.connect(lambda _token: self.hotkey_edited.emit(action))
+        self._edits[action] = hotkey
+        return hotkey
 
-        # ---- 敲击间隔 ----
-        self.spin_delay = NumberField(1, 50, 8)
-        self.spin_delay.setFixedWidth(110)
-        self.spin_delay.setToolTip(
-            "相邻两个字符之间的间隔。太小（1~3ms）某些输入框会丢字符，\n"
-            "太大（>20ms）肉眼能看到明显的「一个字一个字蹦」。")
-        delay_row = QWidget()
-        delay_layout = QHBoxLayout(delay_row)
-        delay_layout.setContentsMargins(0, 0, 0, 0)
-        delay_layout.setSpacing(6)
-        delay_layout.addWidget(QLabel("字符间隔"))
-        delay_layout.addWidget(self.spin_delay)
-        unit = QLabel("毫秒")
-        unit.setObjectName("Muted")
-        delay_layout.addWidget(unit)
-        delay_layout.addStretch(1)
-        box.addWidget(delay_row)
+    def _build_detail_card(self) -> QWidget:
+        """卡 2「敲击细节」：补点击 / 输入通道 / 字符间隔。"""
+        card, box = self._card("敲击细节")
+
+        # ---- 敲字前补一次左键 ----
+        self.chk_click = QCheckBox("敲字前先点一下左键", card)
+        self.chk_click.setToolTip(
+            "QQ、腾讯微云、WeGame 的登录框是页面内输入框：只有收到真实的鼠标\n"
+            "按下，它们才把键盘焦点交给那个框；不点就会把敲进去的字直接丢掉。\n\n"
+            "代价是**指针必须放在要输入的框上**，和参考工具的使用方式一样。\n"
+            "普通输入框里嫌麻烦，可以取消勾选。")
+        box.addWidget(self.chk_click)
 
         # ---- 输入通道 ----
         # 必须露出到界面：``auto`` 只在「事件进不了系统」时才降级，而有些程序
         # （QQ 登录、QQ 游戏大厅）事件进得去却被应用层丢掉，自动模式看不出差别。
-        self.combo_method = QComboBox()
+        self.combo_method = QComboBox(card)
         for label, value in QUICK_METHOD_ITEMS:
             self.combo_method.addItem(label, value)
         # 240 而不是 200：最长一项「自动（推荐）」的中文宽度约 211px，
@@ -289,24 +295,49 @@ class QuickInputPage(QWidget):
             "仅扫描码：只发硬件扫描码，给只按标志位过滤的程序。\n"
             "窗口消息：把文本消息直接投给窗口，不经过输入栈。\n\n"
             "自动模式下敲不进去时，按上面顺序换一条再试。")
-        method_row = QWidget()
-        method_layout = QHBoxLayout(method_row)
-        method_layout.setContentsMargins(0, 0, 0, 0)
-        method_layout.setSpacing(6)
-        method_layout.addWidget(QLabel("输入通道"))
-        method_layout.addWidget(self.combo_method)
-        method_layout.addStretch(1)
-        box.addWidget(method_row)
+        method_row = QHBoxLayout()
+        method_row.setSpacing(8)
+        method_caption = QLabel("输入通道", card)
+        method_caption.setObjectName("FormLabel")
+        method_caption.setFixedWidth(56)
+        method_row.addWidget(method_caption)
+        method_row.addWidget(self.combo_method)
+        method_row.addStretch(1)
+        box.addLayout(method_row)
 
-        # ---- 敲字前补一次左键 ----
-        self.chk_click = QCheckBox("敲字前先点一下左键（页面内输入框需要）")
-        self.chk_click.setToolTip(
-            "QQ、腾讯微云、WeGame 的登录框是页面内输入框：只有收到真实的鼠标\n"
-            "按下，它们才把键盘焦点交给那个框；不点就会把敲进去的字直接丢掉。\n\n"
-            "代价是**指针必须放在要输入的框上**，和参考工具的使用方式一样。\n"
-            "普通输入框里嫌麻烦，可以取消勾选。")
-        box.addWidget(self.chk_click)
-        return group
+        # ---- 敲击间隔 ----
+        self.spin_delay = NumberField(1, 50, 8, card)
+        self.spin_delay.setFixedWidth(96)
+        self.spin_delay.setToolTip(
+            "相邻两个字符之间的间隔。太小（1~3ms）某些输入框会丢字符，\n"
+            "太大（>20ms）肉眼能看到明显的「一个字一个字蹦」。")
+        delay_row = QHBoxLayout()
+        delay_row.setSpacing(8)
+        delay_caption = QLabel("字符间隔", card)
+        delay_caption.setObjectName("FormLabel")
+        delay_caption.setFixedWidth(56)
+        delay_row.addWidget(delay_caption)
+        delay_row.addWidget(self.spin_delay)
+        unit = QLabel("毫秒", card)
+        unit.setObjectName("Muted")
+        delay_row.addWidget(unit)
+        delay_row.addStretch(1)
+        box.addLayout(delay_row)
+
+        note = QLabel(
+            "普通输入框保持「自动」即可；QQ、WeGame 这类页面内登录框敲不进字时，"
+            "勾选「敲字前先点一下左键」并把指针放在输入框上。", card)
+        note.setObjectName("Hint")
+        note.setWordWrap(True)
+        box.addWidget(note)
+        return card
+
+    @staticmethod
+    def _divider(parent: QWidget) -> QFrame:
+        line = QFrame(parent)
+        line.setObjectName("Divider")
+        line.setFrameShape(QFrame.HLine)
+        return line
 
     # ==================================================================
     # 状态联动
@@ -317,9 +348,9 @@ class QuickInputPage(QWidget):
         self.enabled_toggled.emit(bool(checked))
 
     def _set_enabled_ui(self, enabled: bool) -> None:
-        """总开关关闭时把子项灰掉（勾着却按了没反应最让人困惑）。
+        """总开关关闭时把子项灰掉（开着却按了没反应最让人困惑）。
 
-        **保存按钮不灰**：否则用户取消勾选后就没法把「关闭」这个决定存下去，
+        **保存按钮不灰**：否则用户关闭开关后就没法把「关闭」这个决定存下去，
         下次启动又变回开启——这比「灰得不够彻底」严重得多。
         """
         for widget in (self.chk_paste, self.spin_delay, self.combo_method,
@@ -331,12 +362,13 @@ class QuickInputPage(QWidget):
 
     def _refresh_state(self) -> None:
         on = self.chk_enabled.isChecked()
-        self.lbl_state.setText("当前：已启用" if on else "当前：已关闭（这里设的键未被占用）")
+        self.lbl_state.setText("当前：已启用" if on else "当前：已停用（这里设的键未被占用）")
         self.lbl_first_run.setVisible(not on)
+        self.switch_enabled.set_current(1 if on else 0)
         self.refresh_hotkey_summary()
 
     def refresh_hotkey_summary(self) -> None:
-        """把「总开关」文案换成**当前实际绑定的键**。
+        """把标题旁的摘要换成**当前实际绑定的键**。
 
         以前这里写死「F1–F4 由宏匠接管」：用户把键改成别的之后，这句话就成了
         假话——而且它是页面上最显眼的一句，误导性最强。
@@ -347,8 +379,10 @@ class QuickInputPage(QWidget):
         if keys:
             self.chk_enabled.setText(
                 f"启用快捷输入（{' / '.join(keys)} 由宏匠接管）")
+            self.lbl_summary.setText(f"{' / '.join(keys)} 由宏匠接管")
         else:
             self.chk_enabled.setText("启用快捷输入（尚未设置热键）")
+            self.lbl_summary.setText("尚未设置热键")
 
     # ==================================================================
     # 读写

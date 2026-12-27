@@ -668,3 +668,258 @@ class TestHookDispatchOrder:
             assert mapped == []
         finally:
             hook.stop()
+
+
+# ---------------------------------------------------------------------------
+# 方案三第 6 份：映射动作模型扩展（多击 / 键盘按键 / 组合键）
+# ---------------------------------------------------------------------------
+class TestExtendedActions:
+    """新字段 clicks / send_key / combo：校验、序列化、老文件兼容。"""
+
+    def test_kinds_and_labels_complete(self):
+        assert km.KINDS == (km.KIND_CLICK, km.KIND_HOLD, km.KIND_DRAG,
+                            km.KIND_SCROLL, km.KIND_KEY, km.KIND_COMBO)
+        assert [km.KIND_LABELS[k] for k in km.KINDS] == [
+            "单击", "长按", "拖动", "滚轮", "键盘按键", "组合键"]
+
+    def test_display_kind_carries_click_count(self):
+        assert km.KeyMapping(key="j").display_kind == "单击"
+        assert km.KeyMapping(key="j", clicks=2).display_kind == "双击"
+        assert km.KeyMapping(key="j", clicks=3).display_kind == "多击 ×3"
+        assert km.KeyMapping(key="j", clicks=7).display_kind == "多击 ×7"
+        # 连击次数只对单击类有意义：别的动作不被它带偏
+        assert km.KeyMapping(key="j", kind=km.KIND_HOLD, clicks=5).display_kind == "长按"
+        assert km.KeyMapping(key="j", kind=km.KIND_KEY,
+                             send_key="b").display_kind == "键盘按键"
+        assert km.KeyMapping(key="j", kind=km.KIND_COMBO,
+                             combo="ctrl+v").display_kind == "组合键"
+
+    @pytest.mark.parametrize("clicks", [0, 21, -3])
+    def test_clicks_out_of_range_rejected(self, clicks):
+        assert km.KeyMapping(key="j", clicks=clicks).validate()
+
+    @pytest.mark.parametrize("clicks", [1, 2, 3, 20])
+    def test_clicks_in_range_accepted(self, clicks):
+        assert km.KeyMapping(key="j", clicks=clicks).validate() == ""
+
+    def test_key_action_requires_recognized_key(self):
+        assert km.KeyMapping(key="j", kind=km.KIND_KEY).validate()
+        assert km.KeyMapping(key="j", kind=km.KIND_KEY, send_key="b").validate() == ""
+        assert km.KeyMapping(key="j", kind=km.KIND_KEY, send_key="f9").validate() == ""
+        assert km.KeyMapping(key="j", kind=km.KIND_KEY, send_key="ctrl").validate()
+        assert km.KeyMapping(key="j", kind=km.KIND_KEY, send_key="ctrl+k").validate() == ""
+
+    def test_combo_action_requires_valid_combo(self):
+        assert km.KeyMapping(key="j", kind=km.KIND_COMBO).validate()
+        assert km.KeyMapping(key="j", kind=km.KIND_COMBO, combo="alt").validate()
+        good = km.KeyMapping(key="j", kind=km.KIND_COMBO, combo="Ctrl + Alt + V")
+        assert good.validate() == ""
+        assert good.combo == "Ctrl + Alt + V"       # 字段原样保留，落盘时才归一化
+        assert good.describe() == "组合键 · Ctrl + Alt + V"
+
+    def test_scroll_direction_follows_sign(self):
+        assert km.KeyMapping(key="j", kind=km.KIND_SCROLL, amount=3).describe() == (
+            "滚轮 3 格（上滚）")
+        assert km.KeyMapping(key="j", kind=km.KIND_SCROLL, amount=-3).describe() == (
+            "滚轮 3 格（下滚）")
+        assert km.KeyMapping(key="j", kind=km.KIND_SCROLL, amount=0).validate()
+
+    def test_round_trip_keeps_new_fields(self):
+        table = km.KeyMap([
+            km.KeyMapping(key="j", clicks=3),
+            km.KeyMapping(key="k", kind=km.KIND_KEY, send_key="b"),
+            km.KeyMapping(key="ctrl+j", kind=km.KIND_COMBO, combo="Shift+Ctrl+V"),
+        ])
+        data = {row["key"]: row for row in table.to_list()}
+        assert data["j"]["clicks"] == 3
+        assert data["k"]["send_key"] == "b"
+        assert data["ctrl+j"]["combo"] == "ctrl+shift+v"     # 落盘写法归一化（固定顺序）
+        # 老字段原样都在（新字段是追加，不是替换）
+        assert set(data["j"]) >= {"x", "y", "dx", "dy", "x2", "y2", "button",
+                                  "duration_ms", "amount", "note", "clicks"}
+        restored = km.KeyMap.from_list(list(data.values()))
+        items = {m.key: m for m in restored}
+        assert items["j"].clicks == 3
+        assert items["k"].send_key == "b"
+        assert items["ctrl+j"].combo == "ctrl+shift+v"
+        assert items["ctrl+j"].display_kind == "组合键"
+
+    def test_old_json_without_new_fields_reads_as_before(self):
+        """老映射文件（只有 4 种动作、没有 clicks / send_key / combo）照常能读。"""
+        old = {"key": "j", "kind": "click", "x": 0.25, "y": 0.75, "button": "right",
+               "duration_ms": 80, "amount": 1, "note": "旧"}
+        item = km.KeyMapping.from_dict(old)
+        assert item is not None
+        assert (item.clicks, item.send_key, item.combo) == (1, "", "")
+        assert item.display_kind == "单击"
+        assert item.start_point(400, 200) == (100, 150)
+        assert item.button == "right" and item.duration_ms == 80 and item.note == "旧"
+        assert item.validate() == ""
+
+    def test_garbage_new_fields_fall_back_to_defaults(self):
+        item = km.KeyMapping.from_dict({"key": "j", "kind": "key",
+                                        "clicks": "很多", "send_key": 12})
+        assert item is not None
+        assert item.clicks == 1
+        assert item.validate(), "数字当按键名应被校验拦下"
+        assert km.KeyMap.from_list([{"key": "j", "kind": "key", "send_key": 12}]).empty()
+        clamped = km.KeyMapping.from_dict({"key": "j", "clicks": 99})
+        assert clamped.clicks == km.MAX_CLICKS
+        # 未知动作类型仍回落成单击（与旧版行为一致）
+        assert km.KeyMapping.from_dict({"key": "j", "kind": "dance"}).kind == km.KIND_CLICK
+
+    def test_save_and_load_extended(self, tmp_path: Path):
+        ref = ws.WindowRef(exe="app.exe", class_name="App", title="应用")
+        table = km.KeyMap([km.KeyMapping(key="j", clicks=2),
+                           km.KeyMapping(key="k", kind=km.KIND_KEY, send_key="b")],
+                          name="扩展")
+        assert km.save_map(tmp_path, ref, table) is not None
+        loaded = km.load_map(tmp_path, ref)
+        assert [m.display_kind for m in loaded] == ["双击", "键盘按键"]
+        assert km.list_maps(tmp_path)[0].count == 2
+
+    def test_describe_of_multi_click(self):
+        text = km.KeyMapping(key="j", clicks=2, x=0.3, y=0.8).describe()
+        assert text == "双击 · 左键 · 30%,80%"
+        assert "多击 ×4" in km.KeyMapping(key="j", clicks=4).describe()
+        assert km.KeyMapping(key="j", kind=km.KIND_KEY, send_key="b").describe() == (
+            "键盘按键 · B")
+
+
+class _FakeKeyboard:
+    def __init__(self) -> None:
+        self.events: list[tuple] = []
+
+    def press(self, vk: int) -> None:
+        self.events.append(("down", vk))
+
+    def release(self, vk: int) -> None:
+        self.events.append(("up", vk))
+
+
+class TestExtendedExecution:
+    """执行线程：连击次数、滚轮方向、键盘 / 组合键的按下与松开顺序。"""
+
+    def _runner(self, mouse, keyboard=None, guard=None):
+        return MappingRunner(
+            geometry=lambda: (0, 0, 200, 100),
+            mouse_factory=lambda: mouse,
+            keyboard_factory=(lambda: keyboard) if keyboard is not None else None,
+            guard=guard,
+        )
+
+    def _run(self, runner, mapping):
+        fired: list = []
+        runner._on_fired = fired.append
+        try:
+            runner.submit(mapping)
+            assert _wait_until(lambda: fired)
+        finally:
+            runner.stop()
+
+    def test_double_and_multi_click_press_count(self):
+        for clicks in (2, 3):
+            mouse = _FakeMouse()
+            self._run(self._runner(mouse), km.KeyMapping(key="j", clicks=clicks,
+                                                         duration_ms=10))
+            downs = [e for e in mouse.events if e[0] == "press"]
+            ups = [e for e in mouse.events if e[0] == "release"]
+            assert len(downs) == clicks, f"{clicks} 击应按下 {clicks} 次"
+            assert len(ups) == clicks, "按几次就要松几次，否则鼠标卡在按下状态"
+
+    def test_scroll_direction_follows_amount_sign(self):
+        for amount, expected in ((3, 3), (-3, -3)):
+            mouse = _FakeMouse()
+            self._run(self._runner(mouse),
+                      km.KeyMapping(key="j", kind=km.KIND_SCROLL, amount=amount))
+            scrolls = [e for e in mouse.events if e[0] == "scroll"]
+            assert scrolls == [("scroll", 0, expected)]
+
+    def test_single_key_down_then_up(self):
+        keyboard, mouse = _FakeKeyboard(), _FakeMouse()
+        self._run(self._runner(mouse, keyboard),
+                  km.KeyMapping(key="j", kind=km.KIND_KEY, send_key="b"))
+        assert keyboard.events == [("down", 0x42), ("up", 0x42)]
+        assert [e for e in mouse.events if e[0] in ("press", "release")] == []
+
+    def test_combo_presses_modifiers_first_and_releases_in_reverse(self):
+        keyboard, mouse = _FakeKeyboard(), _FakeKeyboard()
+        self._run(self._runner(mouse, keyboard),
+                  km.KeyMapping(key="j", kind=km.KIND_COMBO, combo="ctrl+shift+v"))
+        downs = [vk for kind, vk in keyboard.events if kind == "down"]
+        ups = [vk for kind, vk in keyboard.events if kind == "up"]
+        # 修饰键 → 主键；松开时主键 → 修饰键逆序
+        assert downs == [0x11, 0x10, 0x56]
+        assert ups == [0x56, 0x10, 0x11]
+        # 整个序列：全部按下都在任何一次松开之前
+        first_up = keyboard.events.index(("up", 0x56))
+        assert all(kind == "down" for kind, _ in keyboard.events[:first_up])
+        assert all(kind == "up" for kind, _ in keyboard.events[first_up:])
+
+    def test_key_injection_is_guarded(self):
+        guard_calls: list[int] = []
+
+        class _Guard:
+            def __enter__(self):
+                guard_calls.append(1)
+
+            def __exit__(self, *exc):
+                return False
+
+        keyboard, mouse = _FakeKeyboard(), _FakeMouse()
+        self._run(self._runner(mouse, keyboard, guard=lambda: _Guard()),
+                  km.KeyMapping(key="j", kind=km.KIND_COMBO, combo="ctrl+v"))
+        # 3 次按下 / 松开各包一次守卫
+        assert len(guard_calls) == 4
+
+    def test_keyboard_failure_still_releases_pressed_keys(self):
+        """主键按下失败时，已经按下的修饰键必须被松开，否则 Ctrl 会一直粘住。"""
+        keyboard, mouse = _FakeKeyboard(), _FakeMouse()
+        real_press = keyboard.press
+
+        def press(vk):
+            if vk == 0x56:            # 主键 V：模拟注入失败
+                raise RuntimeError("注入失败")
+            real_press(vk)
+
+        keyboard.press = press
+        runner = self._runner(mouse, keyboard)
+        errors: list[str] = []
+        runner._on_error = errors.append
+        try:
+            runner.submit(km.KeyMapping(key="j", kind=km.KIND_COMBO, combo="ctrl+v"))
+            assert _wait_until(lambda: errors)
+            assert _wait_until(lambda: ("up", 0x11) in keyboard.events)
+        finally:
+            runner.stop()
+        assert keyboard.events == [("down", 0x11), ("up", 0x11)]
+
+    def test_abort_releases_held_modifier(self):
+        keyboard, mouse = _FakeKeyboard(), _FakeMouse()
+        runner = self._runner(mouse, keyboard)
+        runner._key_tap = 0
+        runner.start()
+        try:
+            runner._keyboard = keyboard
+            runner._key_down(0x11)
+            assert runner._pressed_keys == [0x11]
+            runner.abort()
+            runner._release_all_keys()
+            assert keyboard.events == [("down", 0x11), ("up", 0x11)]
+            assert runner._pressed_keys == []
+        finally:
+            runner.stop()
+
+    def test_default_controllers_use_sendinput(self):
+        """默认鼠标控制器的移动必须走 SendInput（不是 pynput 的 SetCursorPos）。"""
+        from core import win_input
+
+        wrapper = MappingRunner()._mouse_factory()
+        inner = wrapper._ctl                      # 真正干活的 pynput 控制器
+        assert type(inner).__name__ == "SendInputMouse"
+        assert "_position_set" in type(inner).__dict__, "移动必须换成 SendInput 版本"
+        assert hasattr(win_input, "send_physical_key")
+
+    def test_multi_click_gap_constant(self):
+        from core.key_mapper import _MULTI_CLICK_GAP_MS
+        assert 40 <= _MULTI_CLICK_GAP_MS <= 200

@@ -13,12 +13,12 @@
 """
 
 
-from PySide6.QtCore import Qt, Signal
-from PySide6.QtGui import QKeyEvent
+from PySide6.QtCore import QSize, Qt, Signal
+from PySide6.QtGui import QKeyEvent, QPainter
 from PySide6.QtWidgets import (QCheckBox, QComboBox, QDoubleSpinBox,
-                               QFormLayout, QGroupBox, QHBoxLayout, QLabel,
-                               QLineEdit, QPushButton, QScrollArea, QToolButton,
-                               QVBoxLayout, QWidget)
+                               QFormLayout, QGridLayout, QHBoxLayout, QToolButton,
+                               QLabel, QLineEdit, QPushButton,
+                               QScrollArea, QVBoxLayout, QWidget)
 
 from core.config import HOTKEY_LABELS
 from core.hotkey_manager import display_name, normalize_token, probe_hotkey
@@ -212,6 +212,23 @@ class HotkeyEdit(QLineEdit):
         return ""
 
 
+
+class _ElideLabel(QLabel):
+    """单行标签：放不下时右侧打省略号（完整文字在 tooltip 里）。"""
+
+    def __init__(self, text: str, parent: QWidget | None = None) -> None:
+        super().__init__(text, parent)
+        self.setObjectName("Hint")
+        self.setToolTip(text)
+        self.setMinimumWidth(60)
+
+    def paintEvent(self, event) -> None:  # noqa: N802 - Qt 命名
+        painter = QPainter(self)
+        metrics = painter.fontMetrics()
+        text = metrics.elidedText(self.text(), Qt.ElideRight, self.width())
+        painter.drawText(self.rect(), int(Qt.AlignVCenter | Qt.AlignLeft), text)
+
+
 class SettingsPage(QWidget):
     """设置页。"""
 
@@ -231,16 +248,9 @@ class SettingsPage(QWidget):
         self._edits: dict[str, HotkeyEdit] = {}
 
         outer = QVBoxLayout(self)
-        outer.setContentsMargins(18, 14, 18, 14)
-        outer.setSpacing(10)
-
-        title = QLabel("设置")
-        title.setObjectName("CardTitle")
-        outer.addWidget(title)
-
-        hint = QLabel("热键在「快捷键方案」里选一个即可使用；脚本会保存到下方脚本目录。")
-        hint.setObjectName("Hint")
-        outer.addWidget(hint)
+        outer.setContentsMargins(styles.CONTENT_MARGIN, 12, styles.CONTENT_MARGIN,
+                                 styles.CONTENT_MARGIN)
+        outer.setSpacing(styles.CARD_SPACING)
 
         scroll = QScrollArea(self)
         scroll.setWidgetResizable(True)
@@ -252,71 +262,25 @@ class SettingsPage(QWidget):
 
         layout = QVBoxLayout(inner)
         layout.setContentsMargins(0, 0, 6, 0)
-        layout.setSpacing(12)
+        layout.setSpacing(styles.CARD_SPACING)
 
-        # ----------------------- 界面 -----------------------
-        layout.addWidget(self._build_theme_group())
+        # 卡 1「快捷键方案」：方案下拉 + 热键字段（两列）+ 热键独占
+        card, box = self._card("快捷键方案")
+        box.addLayout(self._build_profile_row(card))
+        box.addWidget(self._profile_hint(card))
+        box.addWidget(self._divider(card))
+        box.addLayout(self._build_hotkey_grid(card))
+        box.addWidget(self._divider(card))
+        box.addLayout(self._build_exclusive(card))
+        layout.addWidget(card)
 
-        # ----------------------- 快捷键方案 -----------------------
-        layout.addWidget(self._build_profile_group())
-
-        # ------------------------- 热键 -------------------------
-        group_hotkey = QGroupBox("全局热键")
-        form = QFormLayout(group_hotkey)
+        # 卡 2「录制与回放」
+        card, box = self._card("录制与回放")
+        form = QFormLayout()
         form.setLabelAlignment(Qt.AlignLeft | Qt.AlignVCenter)
         form.setFormAlignment(Qt.AlignLeft | Qt.AlignTop)
         form.setHorizontalSpacing(16)
-        form.setVerticalSpacing(8)
-
-        for action, (label, describe) in HOTKEY_LABELS.items():
-            row = QWidget()
-            row_layout = QHBoxLayout(row)
-            row_layout.setContentsMargins(0, 0, 0, 0)
-            row_layout.setSpacing(8)
-            # 出厂是空串：没选方案时这些框就是空的（= 该功能没有热键）
-            edit = HotkeyEdit("", row)
-            edit.setToolTip(describe)
-            # 改键要通知主窗口：它负责「第一次改键时自动另存为新方案」
-            edit.key_captured.connect(lambda _token, a=action: self.hotkey_edited.emit(a))
-            self._edits[action] = edit
-            row_layout.addWidget(edit)
-            tip = QLabel(describe)
-            tip.setObjectName("Hint")
-            row_layout.addWidget(tip, 1)
-            form.addRow(label, row)
-        layout.addWidget(group_hotkey)
-
-        # ------------------------- 热键独占 -------------------------
-        group_exclusive = QGroupBox("热键独占")
-        ex_layout = QVBoxLayout(group_exclusive)
-        ex_layout.setContentsMargins(10, 8, 10, 8)
-        ex_layout.setSpacing(6)
-
-        self.chk_exclusive = QCheckBox("热键独占模式（推荐开启）")
-        self.chk_exclusive.setToolTip(
-            "开启后，运行期间按下已注册的热键会被本程序独占：\n"
-            "只执行 宏匠 的功能，不再把按键传给浏览器等前台程序。\n"
-            "原理：安装 Win32 低级键盘钩子（WH_KEYBOARD_LL）拦截按键。"
-        )
-        self.chk_exclusive.toggled.connect(self._on_exclusive_toggled)
-        ex_layout.addWidget(self.chk_exclusive)
-
-        ex_hint = QLabel(
-            "· 关闭后热键仍然可用，但 F6/F9 等按键也会同时触发前台软件原本的功能。\n"
-            "· 若前台是「以管理员身份运行」的程序，Windows 会忽略本程序的钩子，"
-            "独占会失效；此时请以管理员身份运行 宏匠，或更换热键。\n"
-            "· Win 键与 Esc 永远不会被独占，以免把系统锁死。"
-        )
-        ex_hint.setObjectName("Hint")
-        ex_hint.setWordWrap(True)
-        ex_layout.addWidget(ex_hint)
-        layout.addWidget(group_exclusive)
-
-        # ------------------------- 录制 / 回放 -------------------------
-        group_opt = QGroupBox("录制与回放")
-        opt_form = QFormLayout(group_opt)
-        opt_form.setHorizontalSpacing(16)
-        opt_form.setVerticalSpacing(8)
+        form.setVerticalSpacing(10)
 
         # 第九阶段起：「记录鼠标移动」「仅录制点击坐标」开关已删除，
         # 录制始终记录鼠标移动 + 点击；这里只保留抖动过滤参数。
@@ -326,12 +290,12 @@ class SettingsPage(QWidget):
         self.spin_interval = NumberField(0, 200, 50)
         self.spin_interval.setFixedWidth(110)
         self.spin_interval.setToolTip("抖动过滤：相邻移动的时间间隔小于该值且位移很小时丢弃")
-        opt_form.addRow("移动最小间隔", _unit_row(self.spin_interval, "毫秒"))
+        form.addRow("移动最小间隔", _unit_row(self.spin_interval, "毫秒"))
 
         self.spin_distance = NumberField(0, 50, 2)
         self.spin_distance.setFixedWidth(110)
         self.spin_distance.setToolTip("抖动过滤：相邻移动的位移小于该像素数且间隔很小时丢弃")
-        opt_form.addRow("移动最小位移", _unit_row(self.spin_distance, "像素"))
+        form.addRow("移动最小位移", _unit_row(self.spin_distance, "像素"))
 
         self.spin_speed = QDoubleSpinBox()
         self.spin_speed.setRange(0.1, 10.0)
@@ -339,12 +303,13 @@ class SettingsPage(QWidget):
         self.spin_speed.setDecimals(1)
         self.spin_speed.setFixedWidth(110)
         self.spin_speed.setToolTip("模式一时间轴倍率：1.0 为原速，2.0 为两倍速")
-        opt_form.addRow("回放速度", _unit_row(self.spin_speed, "倍"))
+        form.addRow("回放速度", _unit_row(self.spin_speed, "倍"))
 
         self.edit_scripts = QLineEdit()
         self.edit_scripts.setReadOnly(True)
+        self.edit_scripts.setMinimumWidth(260)
         self.edit_scripts.setToolTip("脚本 JSON 的存放目录（由配置文件决定）")
-        opt_form.addRow("脚本目录", self.edit_scripts)
+        form.addRow("脚本目录", self.edit_scripts)
 
         self.chk_sound = QCheckBox("状态提示音")
         self.chk_sound.setToolTip(
@@ -353,7 +318,7 @@ class SettingsPage(QWidget):
             "回放是高音区（另外结束时是三连降），同一个动作换音区，\n"
             "闭着眼也能分清在录还是在放。停止录制不发声。"
         )
-        opt_form.addRow("", self.chk_sound)
+        form.addRow("", self.chk_sound)
 
         # 单步提示音：模式二连按十几次，很多人希望这里安静，所以给独立开关
         self.chk_step_sound = QCheckBox("单步上下步也发提示音")
@@ -369,16 +334,17 @@ class SettingsPage(QWidget):
         step_sound_layout.setSpacing(0)
         step_sound_layout.addWidget(self.chk_step_sound)
         step_sound_layout.addStretch(1)
-        opt_form.addRow("", step_sound_row)
+        form.addRow("", step_sound_row)
         # 总开关关掉时，子选项跟着灰掉，避免「勾着却没声音」的困惑
         self.chk_sound.toggled.connect(self.chk_step_sound.setEnabled)
-        layout.addWidget(group_opt)
+        box.addLayout(form)
+        layout.addWidget(card)
 
-        # ------------------------- 智能合并 -------------------------
-        group_merge = QGroupBox("智能合并（步骤编辑器显示方式）")
-        merge_layout = QVBoxLayout(group_merge)
-        merge_layout.setContentsMargins(10, 8, 10, 8)
-        merge_layout.setSpacing(6)
+        # 卡 3「智能合并」
+        card, box = self._card("智能合并")
+        sub = QLabel("步骤列表的显示方式：把连续的几个原始事件合并成一步", card)
+        sub.setObjectName("Hint")
+        box.addWidget(sub)
 
         self.chk_merge_combo = QCheckBox("自动合并组合键")
         self.chk_merge_combo.setToolTip(
@@ -387,7 +353,7 @@ class SettingsPage(QWidget):
             "模式二按一次热键就完整触发一次组合键，稳定不失效。"
         )
         self.chk_merge_combo.toggled.connect(self._emit_merge)
-        merge_layout.addWidget(self.chk_merge_combo)
+        box.addWidget(self.chk_merge_combo)
 
         self.chk_merge_multi = QCheckBox("自动合并双击 / 三击")
         self.chk_merge_multi.setToolTip(
@@ -396,7 +362,7 @@ class SettingsPage(QWidget):
             "模式二按一次热键就完整触发一次双击，系统能正确识别。"
         )
         self.chk_merge_multi.toggled.connect(self._emit_merge)
-        merge_layout.addWidget(self.chk_merge_multi)
+        box.addWidget(self.chk_merge_multi)
 
         merge_hint = QLabel(
             "· 两个开关默认开启；关闭后保持原有拆分记录方式"
@@ -404,25 +370,169 @@ class SettingsPage(QWidget):
             "· 改动会立刻对当前列表生效；保存脚本后重新载入仍按当时的开关合并。\n"
             "· 手工拆分过的步骤不会被再次合并，编辑结果会被尊重。"
         )
-        merge_hint.setObjectName("Hint")
+        merge_hint.setObjectName("Muted")
         merge_hint.setWordWrap(True)
-        merge_layout.addWidget(merge_hint)
-        layout.addWidget(group_merge)
+        box.addWidget(merge_hint)
+        layout.addWidget(card)
+
+        # 卡 4「界面」
+        card, box = self._card("界面")
+        row = QHBoxLayout()
+        row.setSpacing(8)
+        caption = QLabel("主题", card)
+        caption.setObjectName("FormLabel")
+        caption.setFixedWidth(96)
+        row.addWidget(caption)
+        self.combo_theme = QComboBox(card)
+        self.combo_theme.setFixedWidth(160)
+        self.combo_theme.setToolTip(
+            "深色 / 浅色外观。选「跟随系统」时按 Windows 的深浅色应用模式自动确定，\n"
+            "切换系统主题后需重新启动宏匠才会跟上。")
+        for key, label in self._THEME_ITEMS:
+            self.combo_theme.addItem(label, key)
+        self.combo_theme.currentIndexChanged.connect(self._on_theme_changed)
+        row.addWidget(self.combo_theme)
+        tip = QLabel("立即生效；顶栏的日 / 月按钮也能切换", card)
+        tip.setObjectName("Hint")
+        row.addWidget(tip, 1)
+        box.addLayout(row)
+        layout.addWidget(card)
         layout.addStretch(1)
 
-        # ------------------------- 按钮 -------------------------
+        # 底部一行按钮
         buttons = QHBoxLayout()
-        buttons.addStretch(1)
+        buttons.setSpacing(6)
         self.btn_reset = QPushButton("撤销热键改动")
         self.btn_reset.setObjectName("GhostButton")
+        self.btn_reset.setCursor(Qt.PointingHandCursor)
         self.btn_reset.setToolTip("把热键框恢复成当前配置里的样子（不写盘）")
         self.btn_reset.clicked.connect(self.reset_hotkeys)
         buttons.addWidget(self.btn_reset)
+        buttons.addStretch(1)
         self.btn_save = QPushButton("保存设置")
         self.btn_save.setObjectName("PrimaryButton")
+        self.btn_save.setCursor(Qt.PointingHandCursor)
         self.btn_save.clicked.connect(self._on_save)
         buttons.addWidget(self.btn_save)
         outer.addLayout(buttons)
+
+    # ------------------------------------------------------------------
+    # 卡片骨架
+    # ------------------------------------------------------------------
+    @staticmethod
+    def _card(title: str) -> tuple[QWidget, QVBoxLayout]:
+        """一张卡：标题 + 内容区（与其它页面同一套 ``Card`` / ``CardTitle``）。"""
+        card = QWidget()
+        card.setObjectName("Card")
+        box = QVBoxLayout(card)
+        box.setContentsMargins(14, 12, 14, 12)
+        box.setSpacing(10)
+        label = QLabel(title, card)
+        label.setObjectName("CardTitle")
+        box.addWidget(label)
+        return card, box
+
+    @staticmethod
+    def _divider(parent: QWidget) -> QWidget:
+        line = QWidget(parent)
+        line.setObjectName("Divider")
+        line.setFixedHeight(1)
+        return line
+
+    def _build_hotkey_grid(self, parent: QWidget) -> QGridLayout:
+        """全局热键字段：两列，每格「功能名 · 热键框 · 一句说明（放不下就省略号）。"""
+        grid = QGridLayout()
+        grid.setHorizontalSpacing(18)
+        grid.setVerticalSpacing(8)
+        columns = 2
+        for index, (action, (label, describe)) in enumerate(HOTKEY_LABELS.items()):
+            cell = QWidget(parent)
+            row = QHBoxLayout(cell)
+            row.setContentsMargins(0, 0, 0, 0)
+            row.setSpacing(8)
+            name = QLabel(label, cell)
+            name.setFixedWidth(96)
+            name.setToolTip(describe)
+            row.addWidget(name)
+            # 出厂是空串：没选方案时这些框就是空的（= 该功能没有热键）
+            edit = HotkeyEdit("", cell)
+            edit.setMinimumWidth(150)
+            edit.setToolTip(describe)
+            # 改键要通知主窗口：它负责「第一次改键时自动另存为新方案」
+            edit.key_captured.connect(lambda _token, a=action: self.hotkey_edited.emit(a))
+            self._edits[action] = edit
+            row.addWidget(edit)
+            tip = _ElideLabel(describe, cell)
+            row.addWidget(tip, 1)
+            grid.addWidget(cell, index // columns, index % columns)
+        return grid
+
+    def _build_profile_row(self, parent: QWidget) -> QHBoxLayout:
+        row = QHBoxLayout()
+        row.setSpacing(8)
+        caption = QLabel("当前方案", parent)
+        caption.setObjectName("FormLabel")
+        caption.setFixedWidth(96)
+        row.addWidget(caption)
+        self.combo_profile = QComboBox(parent)
+        self.combo_profile.setMinimumWidth(260)
+        self.combo_profile.setToolTip(
+            "选中一个方案，下面的热键立刻换成那个方案的按键（并写入配置）。\n"
+            "「不使用方案」= 一个键都不占用，全部功能只能点按钮。")
+        self.combo_profile.currentIndexChanged.connect(self._on_profile_changed)
+        row.addWidget(self.combo_profile)
+        self.btn_profile_save = QPushButton("另存为新方案…", parent)
+        self.btn_profile_save.setObjectName("GhostButton")
+        self.btn_profile_save.setCursor(Qt.PointingHandCursor)
+        self.btn_profile_save.setToolTip(
+            "把当前这些按键存成一个新方案（可自己起名），\n"
+            "文件写在配置目录旁边的 hotkey_sets 文件夹里。")
+        self.btn_profile_save.clicked.connect(self.hotkey_profile_save_as.emit)
+        row.addWidget(self.btn_profile_save)
+
+        self.btn_profile_delete = QPushButton("删除此方案", parent)
+        self.btn_profile_delete.setObjectName("GhostButton")
+        self.btn_profile_delete.setCursor(Qt.PointingHandCursor)
+        self.btn_profile_delete.setToolTip(
+            "删除当前的用户方案（内置的「标准方案」不能删）")
+        self.btn_profile_delete.setEnabled(False)
+        self.btn_profile_delete.clicked.connect(self.hotkey_profile_delete.emit)
+        row.addWidget(self.btn_profile_delete)
+        row.addStretch(1)
+        return row
+
+    @staticmethod
+    def _profile_hint(parent: QWidget) -> QLabel:
+        # ★ 强调用 <b>，不要用 markdown 的 **：QLabel 不认 markdown，
+        #   以前这里写的是 ``**不占用任何按键**``，界面上会把星号原样显示出来。
+        hint = QLabel(
+            "· 出厂<b>不占用任何按键</b>：选一个现成的方案，或者直接去改下面某一个键。\n"
+            "· 第一次改键时，当前方案会<b>自动另存为一个新方案</b>（名字叫「我的热键」），"
+            "之后的改动都写进那个方案里，内置方案不会被改坏。\n"
+            "· 留空的框表示「这个功能没有热键」，可以照常点按钮操作；"
+            "同一个键被两个功能占用时，两个框都会标红。", parent)
+        hint.setObjectName("Hint")
+        hint.setWordWrap(True)
+        return hint
+
+    def _build_exclusive(self, parent: QWidget) -> QHBoxLayout:
+        row = QHBoxLayout()
+        row.setSpacing(10)
+        self.chk_exclusive = QCheckBox("热键独占模式（推荐开启）", parent)
+        self.chk_exclusive.setToolTip(
+            "开启后，运行期间按下已注册的热键会被本程序独占：\n"
+            "只执行 宏匠 的功能，不再把按键传给浏览器等前台程序。\n"
+            "原理：安装 Win32 低级键盘钩子（WH_KEYBOARD_LL）拦截按键。\n\n"
+            "· 关闭后热键仍然可用，但热键也会同时触发前台软件原本的功能；"
+            "按键映射必须开启独占才能工作。\n"
+            "· 若前台是「以管理员身份运行」的程序，Windows 会忽略本程序的钩子，"
+            "独占会失效；此时请以管理员身份运行 宏匠，或更换热键。\n"
+            "· Win 键与 Esc 永远不会被独占，以免把系统锁死。"
+        )
+        self.chk_exclusive.toggled.connect(self._on_exclusive_toggled)
+        row.addWidget(self.chk_exclusive)
+        row.addStretch(1)
+        return row
 
     # ------------------------------------------------------------------
     # 界面（设计语言第 1 期）
@@ -433,40 +543,6 @@ class SettingsPage(QWidget):
         ("light", "浅色"),
         ("dark", "深色"),
     )
-
-    def _build_theme_group(self) -> QGroupBox:
-        """「界面」分组：浅色 / 深色 / 跟随系统（DESIGN_LANGUAGE §10）。
-
-        选中立即换肤并写配置（与热键独占开关同一即时生效范式）；
-        换肤由主窗口统一执行：整表 setStyleSheet 一次，无常驻开销。
-        """
-        group = QGroupBox("界面")
-        form = QFormLayout(group)
-        form.setLabelAlignment(Qt.AlignLeft | Qt.AlignVCenter)
-        form.setHorizontalSpacing(16)
-        form.setVerticalSpacing(8)
-
-        row = QWidget()
-        lay = QHBoxLayout(row)
-        lay.setContentsMargins(0, 0, 0, 0)
-        lay.setSpacing(8)
-
-        self.combo_theme = QComboBox()
-        self.combo_theme.setFixedWidth(160)
-        self.combo_theme.setToolTip(
-            "深色 / 浅色外观。选「跟随系统」时按 Windows 的深浅色应用模式自动确定，\n"
-            "切换系统主题后需重新启动宏匠才会跟上。")
-        for key, label in self._THEME_ITEMS:
-            self.combo_theme.addItem(label, key)
-        self.combo_theme.currentIndexChanged.connect(self._on_theme_changed)
-        lay.addWidget(self.combo_theme)
-
-        tip = QLabel("立即生效；深浅两套为同一套设计语言")
-        tip.setObjectName("Hint")
-        lay.addWidget(tip, 1)
-
-        form.addRow("主题", row)
-        return group
 
     def _on_theme_changed(self, index: int) -> None:
         mode = self.combo_theme.itemData(index) or "system"
@@ -480,69 +556,6 @@ class SettingsPage(QWidget):
                 self.combo_theme.setCurrentIndex(i)
                 self.combo_theme.blockSignals(False)
                 break
-
-    def _build_profile_group(self) -> QGroupBox:
-        """「快捷键方案」：整套绑定一起切换。
-
-        为什么要有这一层（用户 2026-11-13 的反馈）：13 个功能原来全都硬绑着
-        出厂键，一装就占了半个键盘；而且「功能 = 某个键」被写死在提示里，
-        用户改了键，提示还是旧键。现在把「一组按键绑定」当成一个可命名的对象
-        来管理，提示语也跟着当前绑定实时生成（见 ``MainWindow._refresh_sidebar_hints``）。
-
-        叫「方案」而不是「套」（2026-11-13 用户定名）：「套」是量词，当名词用
-        时「当前套 / 删除此套」都得靠上下文补宾语；「方案」是正经名词，也贴行业
-        习惯（JetBrains 的 Keymap 官方中文就叫「键位方案」）。**只改显示文字，
-        内部标识一律不动**——配置键仍叫 ``hotkey_profile``，目录仍是
-        ``hotkey_sets/``，改了就要搬用户的文件，为一个措辞不值。
-        """
-        group = QGroupBox("快捷键方案")
-        box = QVBoxLayout(group)
-        box.setContentsMargins(10, 8, 10, 8)
-        box.setSpacing(8)
-
-        row = QWidget()
-        lay = QHBoxLayout(row)
-        lay.setContentsMargins(0, 0, 0, 0)
-        lay.setSpacing(8)
-        lay.addWidget(QLabel("当前方案"))
-
-        self.combo_profile = QComboBox()
-        self.combo_profile.setFixedWidth(300)
-        self.combo_profile.setToolTip(
-            "选中一个方案，下面的热键立刻换成那个方案的按键（并写入配置）。\n"
-            "「不使用方案」= 一个键都不占用，全部功能只能点按钮。")
-        self.combo_profile.currentIndexChanged.connect(self._on_profile_changed)
-        lay.addWidget(self.combo_profile)
-
-        self.btn_profile_save = QPushButton("另存为新方案…")
-        self.btn_profile_save.setObjectName("GhostButton")
-        self.btn_profile_save.setToolTip(
-            "把当前这些按键存成一个新方案（可自己起名），\n"
-            "文件写在配置目录旁边的 hotkey_sets 文件夹里。")
-        self.btn_profile_save.clicked.connect(self.hotkey_profile_save_as.emit)
-        lay.addWidget(self.btn_profile_save)
-
-        self.btn_profile_delete = QPushButton("删除此方案")
-        self.btn_profile_delete.setObjectName("GhostButton")
-        self.btn_profile_delete.setToolTip(
-            "删除当前的用户方案（内置的「标准方案」不能删）")
-        self.btn_profile_delete.setEnabled(False)
-        self.btn_profile_delete.clicked.connect(self.hotkey_profile_delete.emit)
-        lay.addWidget(self.btn_profile_delete)
-        lay.addStretch(1)
-        box.addWidget(row)
-
-        # ★ 强调用 <b>，不要用 markdown 的 **：QLabel 不认 markdown，
-        #   以前这里写的是 ``**不占用任何按键**``，界面上会把星号原样显示出来。
-        hint = QLabel(
-            "· 出厂<b>不占用任何按键</b>：选一个现成的方案，或者直接去改下面某一个键。\n"
-            "· 第一次改键时，当前方案会<b>自动另存为一个新方案</b>（名字叫「我的热键」），"
-            "之后的改动都写进那个方案里，内置方案不会被改坏。\n"
-            "· 留空的框表示「这个功能没有热键」，可以照常点按钮操作。")
-        hint.setObjectName("Hint")
-        hint.setWordWrap(True)
-        box.addWidget(hint)
-        return group
 
     def _on_profile_changed(self, index: int) -> None:
         """下拉换方案：把 key 抛给主窗口（主窗口才知道怎么落盘与重挂）。"""
@@ -567,8 +580,6 @@ class SettingsPage(QWidget):
 
     def minimumSizeHint(self):  # noqa: N802 - Qt 命名
         """压低最小高度，避免设置页把窗口最小尺寸顶高。"""
-        from PySide6.QtCore import QSize
-
         return QSize(420, 300)
 
     # ==================================================================

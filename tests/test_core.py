@@ -949,9 +949,13 @@ class TestStepDurationEditing:
         assert ep.build_steps(spread)[0].t_start == 0
 
     def test_format_and_parse_duration(self):
-        assert ep.format_duration(0) == "0.000s"
-        assert ep.format_duration(1500) == "1.500s"
-        assert ep.format_duration(90_000) == "1:30.000"
+        # 2026-12-27：全应用时间统一显示「分:秒」（mm:ss.xx）
+        assert ep.format_duration(0) == "00:00.00"
+        assert ep.format_duration(1500) == "00:01.50"
+        assert ep.format_duration(90_000) == "01:30.00"
+        assert ep.format_clock(0) == "00:00.00"
+        assert ep.format_clock(123_456) == "02:03.46"
+        assert ep.format_clock(-5) == "00:00.00"
         assert ep.parse_duration("30") == 30_000
         assert ep.parse_duration("30s") == 30_000
         assert ep.parse_duration("1500ms") == 1500

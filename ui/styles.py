@@ -38,12 +38,15 @@ THEME_LIGHT: dict[str, str] = {
     "accentSoftHover": "#D9E3FA",
     "accentSoftPress": "#C7D6F7",
     "accentBorder":  "#C9D4FB",   # 浅蓝描边（DialogPreview 等）
-    # —— 状态三色 ——
+    # —— 状态色（方案三双色纪律：全应用只有「强调蓝 + 录制红」两种彩色，其余灰阶）——
     "danger":        "#E5484D",
     "dangerHover":   "#D93B40",
     "dangerSoft":    "#FDEBEC",
-    "ok":            "#30A46C",
-    "warn":          "#D97706",   # 连击块 / 录制暂停
+    # —— 步骤列表行底色（自绘代理读取；深浅各一套，不能写死浅色值）——
+    "rowHover":      "#E9EEF7",   # 鼠标悬停行
+    "rowFocused":    "#F1F3F7",   # 焦点行（未勾选、未框选）
+    "rowChecked":    "#F3F5FA",   # 已勾选行
+    "rowSelected":   "#E6EFFF",   # 框选产生的行选中态
     # —— 侧边栏 ——
     "sidebarBg":     "#F0F2F8",
     "sidebarHover":  "#E4E9F2",
@@ -59,6 +62,7 @@ THEME_LIGHT: dict[str, str] = {
     "tooltipText":   "#FFFFFF",
     "tooltipBorder": "#2A2F36",
     "onAccent":      "#FFFFFF",   # 实心蓝上的文字 / 图标
+    "onDanger":      "#FFFFFF",   # 实心录制红上的文字
     # —— 舞台渐变底（§9：自上而下微微沉入淡蓝，聚光感）——
     "stageGlow":     "#F2F7FE",
     # —— 按钮六档（§4）——
@@ -78,13 +82,6 @@ THEME_LIGHT: dict[str, str] = {
     "btnSecondaryBorder": "#B9C8F5",
     "btnGhostBorder": "#C9CED6",
     "btnDisabledBorder": "#E1E4E9",
-    # —— 剪辑台轨道块类型色（§8，浅色值）——
-    "trackMove":     "#8A99B5",
-    "trackClick":    "#2FA46B",
-    "trackWheel":    "#1895B5",
-    "trackRepeat":   "#D97706",
-    "trackKey":      "#6B7588",
-    "trackCombo":    "#2B5CE6",
 }
 
 THEME_DARK: dict[str, str] = dict(THEME_LIGHT)
@@ -107,12 +104,14 @@ THEME_DARK.update({
     "accentSoftHover": "#2B3A54",
     "accentSoftPress": "#35476A",
     "accentBorder":  "#3A4C6E",
-    # —— 状态三色（暗色提亮）——
+    # —— 状态色 / 行底色（暗色配对）——
     "danger":        "#FF6B6E",
     "dangerHover":   "#FF8285",
     "dangerSoft":    "#31262C",   # rgba(255,107,110,.14) over surface 近似
-    "ok":            "#4ADE80",
-    "warn":          "#F5A623",
+    "rowHover":      "#28323F",
+    "rowFocused":    "#1F2732",
+    "rowChecked":    "#1E2836",
+    "rowSelected":   "#2B3A54",
     # —— 侧边栏 ——
     "sidebarBg":     "#151B24",
     "sidebarHover":  "#263040",
@@ -128,6 +127,7 @@ THEME_DARK.update({
     "tooltipText":   "#E8EBEF",
     "tooltipBorder": "#414D5E",
     "onAccent":      "#FFFFFF",
+    "onDanger":      "#1A0F11",   # 深色下录制红更亮，改用深字保证对比
     # —— 舞台渐变底 ——
     "stageGlow":     "#121A26",
     # —— 按钮 ——
@@ -147,13 +147,6 @@ THEME_DARK.update({
     "btnSecondaryBorder": "#3A4C6E",
     "btnGhostBorder": "#414D5E",
     "btnDisabledBorder": "#2A323E",
-    # —— 轨道块类型色（§8 暗色列）——
-    "trackMove":     "#5A7BA6",
-    "trackClick":    "#39D98A",
-    "trackWheel":    "#3EC5D6",
-    "trackRepeat":   "#F5A623",
-    "trackKey":      "#9AA6BF",
-    "trackCombo":    "#5B8DEF",
 })
 
 #: 合法主题名（"light" / "dark"；"system" 由配置层解析后再进来）
@@ -191,9 +184,15 @@ FIELD_BG = ""
 DANGER = ""
 DANGER_HOVER = ""
 DANGER_LIGHT = ""          # = dangerSoft（历史名保留）
-SUCCESS = ""
+SUCCESS = ""                 # 双色纪律下 = ACCENT（兼容旧名）
 RECORD_RED = ""
-WARN = ""
+WARN = ""                    # 双色纪律下 = TEXT_SECONDARY（灰阶，兼容旧名）
+
+#: 步骤列表行底色（浅 / 深各一套，见 THEME_* 的 row* token）
+ROW_HOVER = ""
+ROW_FOCUSED = ""
+ROW_CHECKED = ""
+ROW_SELECTED = ""
 
 BTN_PRIMARY = ""
 BTN_PRIMARY_HOVER = ""
@@ -282,9 +281,15 @@ def _sync_constants() -> None:
     g["DANGER"] = t["danger"]
     g["DANGER_HOVER"] = t["dangerHover"]
     g["DANGER_LIGHT"] = t["dangerSoft"]
-    g["SUCCESS"] = t["ok"]
+    # 双色纪律：没有绿色 / 橙色 token。「成功」就是强调蓝，「暂停类」用灰阶。
+    g["SUCCESS"] = t["accent"]
     g["RECORD_RED"] = t["danger"]
-    g["WARN"] = t["warn"]
+    g["WARN"] = t["textSub"]
+    # 步骤列表行底色
+    g["ROW_HOVER"] = t["rowHover"]
+    g["ROW_FOCUSED"] = t["rowFocused"]
+    g["ROW_CHECKED"] = t["rowChecked"]
+    g["ROW_SELECTED"] = t["rowSelected"]
     g["BTN_PRIMARY"] = t["btnPrimary"]
     g["BTN_PRIMARY_HOVER"] = t["btnPrimaryHover"]
     g["BTN_PRIMARY_PRESS"] = t["btnPrimaryPress"]
@@ -311,13 +316,6 @@ def _sync_constants() -> None:
     g["SIDEBAR_ICON_ACTIVE"] = t["btnPrimary"]
     g["SIDEBAR_TEXT"] = t["btnDisabledText"]
     g["BG"] = t["bg"]
-    # 剪辑台轨道块类型色（§8）
-    g["TRACK_MOVE"] = t["trackMove"]
-    g["TRACK_CLICK"] = t["trackClick"]
-    g["TRACK_WHEEL"] = t["trackWheel"]
-    g["TRACK_REPEAT"] = t["trackRepeat"]
-    g["TRACK_KEY"] = t["trackKey"]
-    g["TRACK_COMBO"] = t["trackCombo"]
 
 
 # ---------------------------------------------------------------------------
@@ -768,7 +766,8 @@ QCheckBox::indicator:disabled, QRadioButton::indicator:disabled {{
 }}
 
 /* ===================== 列表 / 表格 ===================== */
-QTableWidget#EventTable, QTableWidget#ScriptTable, QTableWidget#PreviewTable {{
+QTableWidget#EventTable, QTableWidget#ScriptTable, QTableWidget#MapTable,
+QTableWidget#PreviewTable {{
     background: {t['surface']};
     border: none;
     gridline-color: {t['border']};
@@ -776,7 +775,7 @@ QTableWidget#EventTable, QTableWidget#ScriptTable, QTableWidget#PreviewTable {{
     selection-background-color: {t['accentSoft']};
 }}
 QTableWidget#EventTable::item, QTableWidget#ScriptTable::item,
-QTableWidget#PreviewTable::item {{
+QTableWidget#MapTable::item, QTableWidget#PreviewTable::item {{
     padding: 4px 6px;
     border-bottom: 1px solid {t['border']};
     color: {t['text']};
@@ -964,9 +963,8 @@ QMessageBox QPushButton {{
     border-bottom: 1px solid {t['border']};
 }}
 #BrandMark {{
-    background: qlineargradient(x1:0, y1:0, x2:1, y2:1,
-                                stop:0 {t['accent']}, stop:1 {t['accentPress']});
-    color: #FFFFFF;
+    background: {t['accent']};
+    color: {t['onAccent']};
     border-radius: 8px;
     font-weight: 700;
     font-size: 13px;
@@ -995,31 +993,44 @@ QComboBox#ScriptChip:hover {{
 QComboBox#ScriptChip:disabled {{
     color: {t['textMuted']};
 }}
-#TabBar {{
-    background: {t['bg']};
-    border-bottom: 1px solid {t['border']};
-}}
-QPushButton#TabButton {{
+/* 顶栏文字 Tab（方案三）：选中 = 实心强调蓝 + 白字；未选 = 灰字透明底 */
+#TopTabBar {{
     background: transparent;
-    border: none;
-    border-bottom: 2px solid transparent;
-    border-radius: 0px;
-    padding: 8px 16px;
+}}
+QPushButton#TopTab {{
+    background: transparent;
+    border: 1px solid transparent;
+    border-radius: 6px;
+    padding: 0 12px;
+    min-height: 28px;   /* QSS 盒模型不含 1px 边框：28 + 2 = 视觉 30px */
+    max-height: 28px;
     color: {t['textSub']};
     font-size: 13px;
     font-weight: 500;
 }}
-QPushButton#TabButton:hover {{
+QPushButton#TopTab:hover {{
+    background: {t['hoverBg']};
     color: {t['text']};
-    border-bottom: 2px solid {t['borderStrong']};
 }}
-QPushButton#TabButton:checked:hover {{
-    border-bottom: 2px solid {t['accent']};
-}}
-QPushButton#TabButton:checked {{
-    color: {t['accent']};
-    border-bottom: 2px solid {t['accent']};
+QPushButton#TopTab:checked {{
+    background: {t['btnPrimary']};
+    border-color: {t['btnPrimary']};
+    color: {t['onAccent']};
     font-weight: 600;
+}}
+QPushButton#TopTab:checked:hover {{
+    background: {t['btnPrimaryHover']};
+    border-color: {t['btnPrimaryHover']};
+}}
+/* 「未保存」徽标：虚线描边的中性徽标（不用彩色，彩色只留给强调蓝与录制红） */
+QLabel#UnsavedBadge {{
+    color: {t['textSub']};
+    border: 1px dashed {t['borderStrong']};
+    border-radius: 6px;
+    padding: 1px 7px;
+    font-size: 11px;
+    font-weight: 600;
+    background: transparent;
 }}
 #MorePanel {{
     background: {t['surface']};
@@ -1038,30 +1049,133 @@ QPushButton#TabButton:checked {{
     margin: 3px 8px;
 }}
 
-/* ===================== 主舞台（§9）=====================
-   自上而下微微沉入 stageGlow 的渐变：平涂白卡 → 有「聚光落在台上」的感觉 */
-#Stage {{
-    background: qlineargradient(x1:0, y1:0, x2:0, y2:1,
-                                stop:0 {t['surface']}, stop:1 {t['stageGlow']});
-    border: 1px solid {t['border']};
-    border-radius: 14px;
+/* ===================== 传输条（方案三：任何页面常驻）=====================
+   ● 录制 = 录制红实心；▶ 回放 = 强调蓝实心；暂停 / 停止 = 灰阶次按钮。
+   全应用只有这两种彩色，其余一律灰阶。 */
+#TransportBar {{
+    background: {t['surface']};
+    border-bottom: 1px solid {t['border']};
 }}
-#StageSub, #StageHint {{
-    color: {t['textSub']};
-    font-size: 12px;
-    background: transparent;
+QPushButton#RecordButton {{
+    background: {t['danger']};
+    border: 1px solid {t['danger']};
+    border-radius: 6px;
+    padding: 0 16px;
+    min-height: 28px;   /* QSS 盒模型不含 1px 边框：28 + 2 = 视觉 30px */
+    max-height: 28px;
+    color: {t['onDanger']};
+    font-size: 13px;
+    font-weight: 600;
 }}
-#StageKey {{
-    color: {t['textSub']};
-    font-size: 11px;
-    background: transparent;
+QPushButton#RecordButton:hover {{
+    background: {t['dangerHover']};
+    border-color: {t['dangerHover']};
 }}
-#StageTimer {{
+QPushButton#RecordButton:pressed {{
+    background: {t['dangerHover']};
+}}
+QPushButton#RecordButton:disabled {{
+    background: {t['btnDisabledBg']};
+    border-color: {t['btnDisabledBorder']};
+    color: {t['btnDisabledText']};
+}}
+QPushButton#PlayButton {{
+    background: {t['btnPrimary']};
+    border: 1px solid {t['btnPrimary']};
+    border-radius: 6px;
+    padding: 0 16px;
+    min-height: 28px;   /* QSS 盒模型不含 1px 边框：28 + 2 = 视觉 30px */
+    max-height: 28px;
+    color: {t['onAccent']};
+    font-size: 13px;
+    font-weight: 600;
+}}
+QPushButton#PlayButton:hover {{
+    background: {t['btnPrimaryHover']};
+    border-color: {t['btnPrimaryHover']};
+}}
+QPushButton#PlayButton:pressed {{
+    background: {t['btnPrimaryPress']};
+}}
+QPushButton#PlayButton:disabled {{
+    background: {t['btnDisabledBg']};
+    border-color: {t['btnDisabledBorder']};
+    color: {t['btnDisabledText']};
+}}
+QPushButton#TransportSecondary {{
+    background: {t['surface']};
+    border: 1px solid {t['borderStrong']};
+    border-radius: 6px;
+    padding: 0 8px;
+    min-height: 28px;   /* QSS 盒模型不含 1px 边框：28 + 2 = 视觉 30px */
+    max-height: 28px;
     color: {t['text']};
-    font-family: "Consolas", "Cascadia Mono", monospace;
-    font-size: 30px;
-    font-weight: 700;
+    font-size: 13px;
+    font-weight: 500;
+}}
+QPushButton#TransportSecondary:hover {{
+    border-color: {t['accent']};
+    color: {t['accent']};
+}}
+QPushButton#TransportSecondary:pressed {{
+    background: {t['pressBg']};
+}}
+QPushButton#TransportSecondary:disabled {{
+    background: {t['btnDisabledBg']};
+    border-color: {t['btnDisabledBorder']};
+    color: {t['btnDisabledText']};
+}}
+QLabel#TransportStatus {{
+    color: {t['text']};
+    font-size: 12.5px;
     background: transparent;
+}}
+
+/* 录制范围 chip 行：选中 = 强调蓝浅底 + 蓝字，未选 = 灰字透明底 */
+QRadioButton#ScopeChip {{
+    background: transparent;
+    border: 1px solid transparent;
+    border-radius: 6px;
+    padding: 3px 12px;
+    color: {t['textSub']};
+    font-size: 12.5px;
+}}
+QRadioButton#ScopeChip:hover {{
+    background: {t['hoverBg']};
+    color: {t['text']};
+}}
+QRadioButton#ScopeChip:checked {{
+    background: {t['accentSoft']};
+    border-color: {t['accent']};
+    color: {t['accent']};
+    font-weight: 600;
+}}
+QRadioButton#ScopeChip::indicator {{
+    width: 0px;
+    height: 0px;
+}}
+QCheckBox#ScopeChip {{
+    background: transparent;
+    border: 1px solid transparent;
+    border-radius: 6px;
+    padding: 3px 10px 3px 8px;
+    color: {t['textSub']};
+    font-size: 12.5px;
+}}
+QCheckBox#ScopeChip:hover {{
+    background: {t['hoverBg']};
+    color: {t['text']};
+}}
+QCheckBox#ScopeChip:checked {{
+    background: {t['accentSoft']};
+    border-color: {t['accent']};
+    color: {t['accent']};
+    font-weight: 600;
+}}
+QCheckBox#ScopeChip::indicator {{
+    width: 13px;
+    height: 13px;
+    border-radius: 3px;
 }}
 #RecBadge {{
     color: {t['danger']};
@@ -1089,6 +1203,155 @@ QLabel#StatusChip {{
     border-radius: 999px;
     padding: 1px 8px;
     font-size: 11px;
+}}
+
+/* ===================== 步骤工作台：右侧共用编辑区（方案三）===================== */
+QWidget#Inspector {{
+    background: {t['surface']};
+    border: 1px solid {t['border']};
+    border-radius: 12px;
+}}
+QFrame#InspectorLine {{
+    background: {t['border']};
+    border: none;
+}}
+QLabel#InspectorTitle {{
+    color: {t['text']};
+    font-size: 13.5px;
+    font-weight: 600;
+    background: transparent;
+}}
+QLabel#InspectorMono {{
+    color: {t['textMuted']};
+    font-family: "Consolas", "Cascadia Mono", monospace;
+    font-size: 12px;
+    background: transparent;
+}}
+QLabel#InspectorSub {{
+    color: {t['textMuted']};
+    font-size: 11.5px;
+    background: transparent;
+}}
+QLabel#InspectorEmptyTitle {{
+    color: {t['text']};
+    font-size: 14px;
+    font-weight: 600;
+    background: transparent;
+}}
+QLabel#FormLabel {{
+    color: {t['textSub']};
+    font-size: 12.5px;
+    background: transparent;
+}}
+QPushButton#BackButton {{
+    border: 1px solid {t['border']};
+    border-radius: 7px;
+    padding: 4px 9px;
+    background: {t['surface']};
+    color: {t['textSub']};
+    font-size: 12px;
+}}
+QPushButton#BackButton:hover {{
+    border: 1px solid {t['accent']};
+    background: {t['accentSoft']};
+    color: {t['accent']};
+}}
+QPushButton#StepTile {{
+    text-align: left;
+    border: 1px solid {t['border']};
+    border-radius: 7px;
+    padding: 2px 8px;
+    min-height: 20px;
+    background: {t['surface']};
+    color: {t['text']};
+    font-size: 12px;
+}}
+QPushButton#StepTile:hover {{
+    border: 1px solid {t['accent']};
+    background: {t['accentSoft']};
+    color: {t['accent']};
+}}
+QLineEdit#CoordField {{
+    border: 1px solid {t['borderStrong']};
+    border-radius: 6px;
+    padding: 0 8px;
+    min-height: 30px;
+    background: {t['surface']};
+    color: {t['text']};
+    font-family: "Consolas", "Cascadia Mono", monospace;
+    font-size: 13px;
+    selection-background-color: {t['accent']};
+}}
+QLineEdit#CoordField:focus {{
+    border: 1px solid {t['accent']};
+}}
+QLineEdit#CoordField:disabled {{
+    background: {t['fieldDisabled']};
+    color: {t['textMuted']};
+}}
+
+/* ===================== 映射编辑遮罩：右键动作菜单 / 修饰键 chip / 绑定气泡 ===================== */
+QPushButton#ActionMenuItem {{
+    background: transparent;
+    border: 1px solid transparent;
+    border-radius: 6px;
+    padding: 4px 10px;
+    color: {t['text']};
+    font-size: 12.5px;
+    text-align: left;
+}}
+QPushButton#ActionMenuItem:hover {{
+    background: {t['accentSoft']};
+    border-color: {t['accent']};
+    color: {t['accent']};
+}}
+QPushButton#ModChip {{
+    background: transparent;
+    border: 1px solid {t['borderStrong']};
+    border-radius: 6px;
+    padding: 3px 10px;
+    min-height: 18px;
+    max-height: 18px;
+    color: {t['textSub']};
+    font-size: 12px;
+}}
+QPushButton#ModChip:hover {{
+    color: {t['text']};
+}}
+QPushButton#ModChip:checked {{
+    background: {t['accentSoft']};
+    border-color: {t['accent']};
+    color: {t['accent']};
+    font-weight: 600;
+}}
+QFrame#BindBubble {{
+    background: {t['surface']};
+    border: 1px solid {t['borderStrong']};
+    border-radius: 8px;
+}}
+/* 气泡上的「×」：取消这个取点（无边框的灰色小按钮，悬停变红） */
+QPushButton#BubbleClose {{
+    border: none;
+    border-radius: 5px;
+    padding: 0;
+    background: transparent;
+    color: {t['textSub']};
+    font-size: 14px;
+    font-weight: 600;
+}}
+QPushButton#BubbleClose:hover {{
+    background: {t['dangerSoft']};
+    color: {t['danger']};
+}}
+/* 快捷键冲突：气泡整框变红（配合左右抖动） */
+QFrame#BindBubble[conflict="true"] {{
+    border: 1px solid {t['danger']};
+    background: {t['dangerSoft']};
+}}
+QListWidget#MapList {{
+    background: transparent;
+    border: none;
+    outline: none;
 }}
 """
 

@@ -26,8 +26,9 @@ from contextlib import nullcontext
 from typing import Any, Callable, Optional
 
 from core import window_scope as ws
-from core.key_map import (KIND_CLICK, KIND_DRAG, KIND_HOLD, KIND_SCROLL,
-                          KeyMap, KeyMapping)
+from core.key_map import (KIND_CLICK, KIND_COMBO, KIND_DRAG, KIND_HOLD,
+                          KIND_KEY, KIND_SCROLL, MOD_ALT, MOD_CTRL, MOD_SHIFT,
+                          MOD_WIN, KeyMap, KeyMapping, split_combo)
 
 log = logging.getLogger(__name__)
 
@@ -42,16 +43,34 @@ _MIN_STEP_MS = 8
 _MIN_CLICK_HOLD_MS = 20
 #: 中断检查的等待片长（秒）：失焦后至少这么快就能松开鼠标
 _SLICE_S = 0.02
+#: 多击时两击之间的间隔（毫秒）：太紧有的程序只认成一次点击
+_MULTI_CLICK_GAP_MS = 80
+#: 键盘注入：每个键按住多久、相邻两次注入之间隔多久（毫秒）
+_KEY_TAP_MS = 20
+#: 修饰键的虚拟键码（左右不分：统一发通用码，目标程序两种都认）
+_MOD_VKS: tuple[tuple[int, int], ...] = (
+    (MOD_CTRL, 0x11), (MOD_ALT, 0x12), (MOD_SHIFT, 0x10), (MOD_WIN, 0x5B),
+)
 
 
 class _PynputMouse:
-    """pynput 鼠标控制器的薄封装（只在执行线程里创建）。"""
+    """鼠标控制器的薄封装（只在执行线程里创建）。
+
+    ★ 移动必须走 ``SendInput``（``core/win_input.make_sendinput_mouse``）：
+    pynput 默认的 ``position`` setter 底层是 ``SetCursorPos``，不产生 pointer
+    输入，Win11 记事本 / 资源管理器菜单的悬停会失效。按下、抬起、滚轮沿用
+    pynput（内部同样走 SendInput）。
+    """
 
     def __init__(self) -> None:
         from pynput import mouse
+        from core import win_input
 
         self._mouse = mouse
-        self._ctl = mouse.Controller()
+        try:
+            self._ctl = win_input.make_sendinput_mouse()
+        except Exception:  # pragma: no cover - 极端环境下退回普通控制器
+            self._ctl = mouse.Controller()
 
     def move(self, x: int, y: int) -> None:
         self._ctl.position = (int(x), int(y))
@@ -73,6 +92,25 @@ class _PynputMouse:
         }.get(str(name), self._mouse.Button.left)
 
 
+class _WinKeyboard:
+    """键盘注入（只在执行线程里创建）：按下 / 松开某个虚拟键。
+
+    用 ``send_physical_key``：键码与扫描码都填准，最接近真键盘；事件带本程序
+    的 ``INJECT_TAG``，键盘钩子据此把它们当「自己人」直接放行，不会再次触发
+    映射或功能热键。
+    """
+
+    def press(self, vk: int) -> None:
+        from core import win_input
+
+        win_input.send_physical_key(int(vk), up=False)
+
+    def release(self, vk: int) -> None:
+        from core import win_input
+
+        win_input.send_physical_key(int(vk), up=True)
+
+
 class MappingRunner:
     """执行线程：从队列里取映射，换算坐标并注入。
 
@@ -83,6 +121,9 @@ class MappingRunner:
         客户区的屏幕矩形。每次执行都重新取，窗口被拖动/缩放后不会点偏。
     mouse_factory:
         造鼠标控制器（默认 :class:`_PynputMouse`）；测试注入假对象。
+    keyboard_factory:
+        造键盘控制器（默认 :class:`_WinKeyboard`），需要 ``press(vk)`` /
+        ``release(vk)`` 两个方法；测试注入假对象。
     guard:
         ``() -> 上下文管理器``，注入期间置位"自身事件"标志。
     on_fired:
@@ -96,9 +137,11 @@ class MappingRunner:
                  mouse_factory: Optional[Callable[[], Any]] = None,
                  guard: Optional[Callable[[], Any]] = None,
                  on_fired: Optional[Callable[[KeyMapping], None]] = None,
-                 on_error: Optional[Callable[[str], None]] = None) -> None:
+                 on_error: Optional[Callable[[str], None]] = None,
+                 keyboard_factory: Optional[Callable[[], Any]] = None) -> None:
         self._geometry = geometry
         self._mouse_factory = mouse_factory or _PynputMouse
+        self._keyboard_factory = keyboard_factory or _WinKeyboard
         self._guard = guard or nullcontext
         self._on_fired = on_fired
         self._on_error = on_error
@@ -110,6 +153,9 @@ class MappingRunner:
         self._mouse: Optional[Any] = None
         #: 当前真的按下过的鼠标键（abort 收尾时逐个松开）
         self._pressed: set[str] = set()
+        #: 当前真的按下过的键盘键（按下的先后顺序；收尾时逆序松开）
+        self._pressed_keys: list[int] = []
+        self._keyboard: Optional[Any] = None
         self._lock = threading.RLock()
         #: 已执行条数 / 丢弃条数（自检与界面反馈）
         self.fired = 0
@@ -140,6 +186,7 @@ class MappingRunner:
             thread.join(timeout=timeout)
         self.abort()
         self._release_all()
+        self._release_all_keys()
 
     def abort(self) -> None:
         """取消当前动作并清空待执行队列（失焦 / 停止回放 / 关闭窗口时调用）。"""
@@ -205,6 +252,7 @@ class MappingRunner:
         mouse = self._mouse_ctl()
 
         if mapping.kind == KIND_SCROLL:
+            # 滚轮：amount 的符号定方向（正 = 向上 / 远离自己，负 = 向下）
             self._move(mouse, *start)
             with self._guard():
                 mouse.scroll(0, int(mapping.amount))
@@ -214,9 +262,14 @@ class MappingRunner:
             self._drag(mouse, start, end, mapping.button, mapping.duration_ms)
         elif mapping.kind == KIND_HOLD:
             self._hold(mouse, start, mapping.button, mapping.duration_ms)
-        else:  # KIND_CLICK
-            self._hold(mouse, start, mapping.button,
-                       max(_MIN_CLICK_HOLD_MS, min(200, mapping.duration_ms)))
+        elif mapping.kind in (KIND_KEY, KIND_COMBO):
+            self._send_keys(mapping)
+        else:  # KIND_CLICK：按 clicks 连按（1 单击 / 2 双击 / ≥3 多击）
+            hold = max(_MIN_CLICK_HOLD_MS, min(200, mapping.duration_ms))
+            for index in range(max(1, int(mapping.clicks))):
+                if index and not self._pause(_MULTI_CLICK_GAP_MS / 1000.0):
+                    break
+                self._hold(mouse, start, mapping.button, hold)
 
         self.fired += 1
         if self._on_fired is not None:
@@ -253,6 +306,66 @@ class MappingRunner:
                        int(round(sy + (ey - sy) * ratio)))
             self._sleep(step_s)
         self._release(mouse, button)
+
+    def _send_keys(self, mapping: KeyMapping) -> None:
+        """键盘按键 / 组合键：修饰键 → 主键 → 逆序松开。
+
+        每一次注入都包在 ``_guard()`` 里（录制器把注入的键当自己人）；
+        ``win_input`` 的事件还带 ``INJECT_TAG``，键盘钩子直接放行，
+        所以注入的键不会被自己的钩子再当成用户输入触发一遍映射。
+        中途被 abort / 抛异常时由 :meth:`_release_all_keys` 逆序松开。
+        """
+        if self._keyboard is None:
+            self._keyboard = self._keyboard_factory()
+        text = mapping.send_key if mapping.kind == KIND_KEY else mapping.combo
+        mask, base = split_combo(text)
+        try:
+            from core.hotkey_manager import key_to_vk
+
+            base_vk = key_to_vk(base)
+        except Exception:  # pragma: no cover - 解析失败按无法注入处理
+            base_vk = None
+        if not isinstance(base_vk, int):
+            raise ValueError(f"无法识别的按键：{base}")
+        order = [vk for bit, vk in _MOD_VKS if int(mask) & bit] + [int(base_vk)]
+        try:
+            for vk in order:
+                self._key_down(vk)
+                self._sleep(_KEY_TAP_MS / 1000.0)
+            self._sleep(_KEY_TAP_MS / 1000.0)
+        finally:
+            self._release_all_keys()
+
+    def _key_down(self, vk: int) -> None:
+        keyboard = self._keyboard
+        vk = int(vk)
+        with self._lock:
+            self._pressed_keys.append(vk)
+        try:
+            with self._guard():
+                keyboard.press(vk)
+        except Exception:
+            # 没注入出去的键不算「按下过」：收尾只松开真的按下去了的键，
+            # 免得对一个没按下的键补一次多余的 key-up
+            with self._lock:
+                if vk in self._pressed_keys:
+                    self._pressed_keys.remove(vk)
+            raise
+
+    def _release_all_keys(self) -> None:
+        """逆序松开全部按下的键盘键（主键先松，修饰键后松）。"""
+        with self._lock:
+            pending = list(reversed(self._pressed_keys))
+            self._pressed_keys = []
+        keyboard = self._keyboard
+        if keyboard is None:
+            return
+        for vk in pending:
+            try:
+                with self._guard():
+                    keyboard.release(vk)
+            except Exception:  # pragma: no cover - 松开失败不该中断收尾
+                log.debug("收尾松开键盘键失败：vk=%s", vk, exc_info=True)
 
     # ------------------------------------------------------------------
     # 底层注入（每一步都包在"自身事件"守卫里）
@@ -296,14 +409,19 @@ class MappingRunner:
 
     def _sleep(self, seconds: float) -> None:
         """可中断的睡眠：abort/stop 之后最多一个切片就返回。"""
+        self._pause(seconds)
+
+    def _pause(self, seconds: float) -> bool:
+        """可中断的等待；返回 ``False`` 表示等待途中被 abort / stop 打断。"""
         if seconds <= 0:
-            return
+            return not (self._abort.is_set() or self._stop.is_set())
         deadline = time.monotonic() + seconds
         while not (self._abort.is_set() or self._stop.is_set()):
             remain = deadline - time.monotonic()
             if remain <= 0:
-                return
+                return True
             time.sleep(min(remain, _SLICE_S))
+        return False
 
     # ------------------------------------------------------------------
     def _mouse_ctl(self) -> Any:
@@ -533,4 +651,4 @@ class KeyMapper:
         return f"{count} 条映射生效中" if self.is_foreground() else "目标不在前台，映射暂不生效"
 
 
-__all__ = ["KeyMapper", "MappingRunner", "QUEUE_MAX"]
+__all__ = ["KeyMapper", "MappingRunner", "QUEUE_MAX", "_MULTI_CLICK_GAP_MS"]

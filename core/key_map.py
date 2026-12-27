@@ -3,7 +3,9 @@
 一条映射回答的是「在这个窗口里按这个键，等于做什么」：
 
 * 触发键：一个普通键，可以带 Ctrl / Alt / Shift / Win 修饰键；
-* 动作类型：单击、长按、拖动、滚轮（本轮只做这四种，一类一个动作）；
+* 动作类型：单击（含双击 / 多击）、长按、拖动、滚轮、键盘按键、组合键
+  （方案三扩展：``clicks`` / ``send_key`` / ``combo`` 三个新字段，老映射文件
+  缺这些字段时按默认值读，行为不变）；
 * 位置：**窗口客户区内的相对比例**（0~1）+ 像素微调。窗口挪了、拉大拉小了
   都还点在该点的地方——这与回放用的"屏幕绝对坐标"是两种口径，别混用；
 * 鼠标键、时长、备注。
@@ -66,15 +68,26 @@ KIND_CLICK = "click"
 KIND_HOLD = "hold"
 KIND_DRAG = "drag"
 KIND_SCROLL = "scroll"
+#: 发送一个按键（``send_key``），如 ``"b"``
+KIND_KEY = "key"
+#: 发送一组组合键（``combo``），如 ``"ctrl+alt+v"``
+KIND_COMBO = "combo"
 
-KINDS: tuple[str, ...] = (KIND_CLICK, KIND_HOLD, KIND_DRAG, KIND_SCROLL)
+KINDS: tuple[str, ...] = (KIND_CLICK, KIND_HOLD, KIND_DRAG, KIND_SCROLL,
+                          KIND_KEY, KIND_COMBO)
 
 KIND_LABELS: dict[str, str] = {
     KIND_CLICK: "单击",
     KIND_HOLD: "长按",
     KIND_DRAG: "拖动",
     KIND_SCROLL: "滚轮",
+    KIND_KEY: "键盘按键",
+    KIND_COMBO: "组合键",
 }
+
+#: 需要鼠标键 / 落点的动作（键盘类动作不看位置）
+MOUSE_KINDS: tuple[str, ...] = (KIND_CLICK, KIND_HOLD, KIND_DRAG)
+KEYBOARD_KINDS: tuple[str, ...] = (KIND_KEY, KIND_COMBO)
 
 BUTTONS: tuple[str, ...] = ("left", "right", "middle")
 BUTTON_LABELS: dict[str, str] = {"left": "左键", "right": "右键", "middle": "中键"}
@@ -84,6 +97,9 @@ MIN_DURATION_MS = 10
 MAX_DURATION_MS = 10000
 #: 位置微调范围（像素），防止手工把坐标改到屏幕外
 MAX_NUDGE_PX = 2000
+#: 连击次数范围：1 = 单击、2 = 双击、≥3 = 多击（界面上的「多击」默认 3）
+MIN_CLICKS = 1
+MAX_CLICKS = 20
 #: 滚轮格数范围（一格 = 系统的 WHEEL_DELTA）
 MIN_SCROLL = -10
 MAX_SCROLL = 10
@@ -230,6 +246,12 @@ class KeyMapping:
     #: 滚轮格数：正数向上（远离自己），负数向下
     amount: int = 1
     note: str = ""
+    #: 连击次数（只对 :data:`KIND_CLICK` 有意义）：1 单击 / 2 双击 / ≥3 多击
+    clicks: int = 1
+    #: 要发送的按键（只对 :data:`KIND_KEY` 有意义），如 ``"b"``
+    send_key: str = ""
+    #: 要发送的组合键（只对 :data:`KIND_COMBO` 有意义），如 ``"ctrl+alt+v"``
+    combo: str = ""
 
     # ------------------------------------------------------------------
     @property
@@ -246,7 +268,19 @@ class KeyMapping:
 
     @property
     def display_kind(self) -> str:
+        """动作名；单击类带出 ``双击`` / ``多击 ×3`` 这样的参数（列表与气泡都用它）。"""
+        if self.kind == KIND_CLICK:
+            clicks = int(self.clicks)
+            if clicks == 2:
+                return "双击"
+            if clicks >= 3:
+                return f"多击 ×{clicks}"
         return KIND_LABELS.get(self.kind, self.kind)
+
+    @property
+    def needs_mouse(self) -> bool:
+        """这个动作要不要鼠标（键盘类动作不需要落点与鼠标键）。"""
+        return self.kind in MOUSE_KINDS or self.kind == KIND_SCROLL
 
     def validate(self) -> str:
         """校验一条映射；返回错误说明，空串表示合法。"""
@@ -271,14 +305,42 @@ class KeyMapping:
                             ("终点 X", self.x2), ("终点 Y", self.y2)):
             if not isinstance(value, (int, float)) or not (0.0 <= float(value) <= 1.0):
                 return f"{name} 超出 0~100% 范围"
-        if self.kind in (KIND_CLICK, KIND_HOLD, KIND_DRAG):
+        if self.kind in MOUSE_KINDS:
             if self.button not in BUTTONS:
                 return f"未知的鼠标键：{self.button}"
             if not (MIN_DURATION_MS <= int(self.duration_ms) <= MAX_DURATION_MS):
                 return f"时长需在 {MIN_DURATION_MS}~{MAX_DURATION_MS} 毫秒之间"
+        if self.kind == KIND_CLICK:
+            try:
+                clicks = int(self.clicks)
+            except (TypeError, ValueError):
+                return "连击次数需是一个整数"
+            if not (MIN_CLICKS <= clicks <= MAX_CLICKS):
+                return f"连击次数需在 {MIN_CLICKS}~{MAX_CLICKS} 之间"
         if self.kind == KIND_SCROLL:
             if not (MIN_SCROLL <= int(self.amount) <= MAX_SCROLL) or int(self.amount) == 0:
                 return f"滚轮格数需在 {MIN_SCROLL}~{MAX_SCROLL} 之间且不为 0"
+        if self.kind == KIND_KEY:
+            return self._validate_send(self.send_key, "要发送的按键")
+        if self.kind == KIND_COMBO:
+            return self._validate_send(self.combo, "要发送的组合键")
+        return ""
+
+    def _validate_send(self, text: str, label: str) -> str:
+        """键盘类动作要发送的键：必填、不能只按修饰键、必须是能注入的键。"""
+        mask, base = split_combo(text)
+        if not base:
+            return (f"{label}不能只有修饰键（如 Ctrl+V）" if mask
+                    else f"{label}不能为空")
+        if base in MODIFIER_BASES:
+            return f"{label}不能只有修饰键"
+        try:
+            from core.hotkey_manager import probe_hotkey
+
+            if not probe_hotkey(base):
+                return f"{label}无法识别：{base}"
+        except Exception:  # pragma: no cover - 热键模块异常时不做硬性拦截
+            pass
         return ""
 
     # ------------------------------------------------------------------
@@ -305,6 +367,9 @@ class KeyMapping:
             "duration_ms": int(self.duration_ms),
             "amount": int(self.amount),
             "note": str(self.note)[:MAX_NOTE_LEN],
+            "clicks": int(self.clicks),
+            "send_key": normalize_combo(self.send_key),
+            "combo": normalize_combo(self.combo),
         }
 
     @classmethod
@@ -335,6 +400,10 @@ class KeyMapping:
                                    MAX_DURATION_MS, 60),
             amount=_clamp_int(data.get("amount"), MIN_SCROLL, MAX_SCROLL, 1) or 1,
             note=str(data.get("note") or "")[:MAX_NOTE_LEN],
+            # 方案三新增字段：老文件没有这些键 → 单击 / 不发键（行为与旧版一致）
+            clicks=_clamp_int(data.get("clicks", 1), MIN_CLICKS, MAX_CLICKS, 1),
+            send_key=normalize_combo(str(data.get("send_key") or "")),
+            combo=normalize_combo(str(data.get("combo") or "")),
         )
         return item
 
@@ -344,6 +413,10 @@ class KeyMapping:
         if self.kind == KIND_SCROLL:
             direction = "上滚" if self.amount > 0 else "下滚"
             return f"{text} {abs(self.amount)} 格（{direction}）"
+        if self.kind == KIND_KEY:
+            return f"{text} · {combo_display(self.send_key)}"
+        if self.kind == KIND_COMBO:
+            return f"{text} · {combo_display(self.combo)}"
         pos = f"{self.x * 100:.0f}%,{self.y * 100:.0f}%"
         if self.kind == KIND_DRAG:
             pos += f" → {self.x2 * 100:.0f}%,{self.y2 * 100:.0f}%"
@@ -694,7 +767,9 @@ def save_map(base_dir: Path | str, ref: Any, key_map: KeyMap) -> Optional[Path]:
 
 __all__ = [
     "BUTTONS", "BUTTON_LABELS", "KINDS", "KIND_LABELS", "KIND_CLICK", "KIND_HOLD",
-    "KIND_DRAG", "KIND_SCROLL", "KeyMap", "KeyMapping", "MAPS_DIR_NAME",
+    "KIND_DRAG", "KIND_SCROLL", "KIND_KEY", "KIND_COMBO", "KEYBOARD_KINDS",
+    "MOUSE_KINDS", "MAX_CLICKS", "MIN_CLICKS",
+    "KeyMap", "KeyMapping", "MAPS_DIR_NAME",
     "MapEntry", "MAX_DURATION_MS", "MAX_NAME_LEN", "MAX_NOTE_LEN", "MAX_SCROLL",
     "MIN_DURATION_MS", "MIN_SCROLL", "MODIFIER_BASES", "MOD_ALL", "MOD_ALT",
     "MOD_CTRL", "MOD_SHIFT", "MOD_WIN",

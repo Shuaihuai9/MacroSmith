@@ -658,7 +658,7 @@ def check_step_timing() -> None:
 
     check("时长文本往返解析",
           ep.parse_duration("2:30") == 150_000 and ep.parse_duration("1500ms") == 1500
-          and ep.format_duration(1500) == "1.500s",
+          and ep.format_duration(1500) == "00:01.50",
           "2:30 / 1500ms / 1.500s")
 
 
@@ -1415,7 +1415,12 @@ def check_loop_config() -> None:
 
 
 def check_dialog_styles() -> None:
-    """第六阶段新增：所有步骤编辑弹窗都套用主界面 QSS。"""
+    """第六阶段新增：所有步骤编辑弹窗都套用主界面 QSS。
+
+    方案三之后步骤编辑并入步骤页右侧属性面板，旧弹窗（插入步骤 / 鼠标 /
+    移动 / 键盘 / 组合键 / 单步时间）已删除；这里只查仍在用的两个弹窗：
+    「重设总时长」与「脚本命名」。
+    """
     print("\n[23] 弹窗样式统一")
     if not QT_AVAILABLE:
         check("Qt 可用（离屏）", False, "未安装 PySide6")
@@ -1429,30 +1434,9 @@ def check_dialog_styles() -> None:
     app = QApplication.instance() or QApplication([])
     from ui import styles
     from ui.name_dialog import NameInputDialog
-    from ui.step_dialog import InsertStepDialog
-    from ui.step_editor import (ComboStepDialog, KeyStepDialog, MouseStepDialog,
-                                MoveStepDialog)
-    from ui.time_dialog import DurationDialog, StepTimeDialog
-
-    click = ep.build_steps([ep.make_click_event(0, "press", "left", 1, 2),
-                            ep.make_click_event(40, "release", "left", 1, 2)])[0]
-    key = ep.build_steps([ep.make_key_event(0, "press", "vk:65", 65),
-                          ep.make_key_event(40, "release", "vk:65", 65)])[0]
-    combo = ep.build_steps([ep.make_key_event(0, "press", "vk:17", 17),
-                            ep.make_key_event(10, "press", "vk:86", 86),
-                            ep.make_key_event(50, "release", "vk:86", 86),
-                            ep.make_key_event(60, "release", "vk:17", 17)])[0]
-    move = ep.build_steps([ep.make_move_event(0, 1, 1)])[0]
-    scroll = ep.build_steps([ep.make_scroll_event(0, 0, -1, 1, 1)])[0]
+    from ui.time_dialog import DurationDialog
 
     dialogs = [
-        ("鼠标编辑", MouseStepDialog(click)),
-        ("移动编辑", MoveStepDialog(move)),
-        ("滚轮编辑", MoveStepDialog(scroll)),
-        ("键盘编辑", KeyStepDialog(key)),
-        ("组合键编辑", ComboStepDialog(combo)),
-        ("插入步骤", InsertStepDialog()),
-        ("单步时间", StepTimeDialog("左键单击", 1, 5, 1000, 1040, 0)),
         ("总时长", DurationDialog(30000, 5)),
         ("脚本命名", NameInputDialog("新建脚本", "输入名称：")),
     ]

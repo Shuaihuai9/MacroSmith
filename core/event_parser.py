@@ -1994,14 +1994,21 @@ def redistribute_duration(events: Sequence[dict[str, Any]],
     return events
 
 
+def format_clock(ms: int) -> str:
+    """毫秒 → ``分:秒`` 文本（全应用唯一的时间显示格式，2026-12-27 用户定）。
+
+    统一写成 ``mm:ss.xx``：分两位、秒两位、再带两位小数（百分之一秒）。
+    带小数是因为宏里的相邻步骤常常只差零点几秒，只写到整秒的话整列都是
+    ``00:00``，看不出先后；要看纯「分:秒」就把末尾的 ``.xx`` 去掉。
+    """
+    total = max(0, int(ms))
+    minutes, rest = divmod(total, 60_000)
+    return f"{minutes:02d}:{rest / 1000:05.2f}"
+
+
 def format_duration(ms: int) -> str:
-    """毫秒转「分:秒.毫秒」文本。"""
-    ms = max(0, int(ms))
-    minutes, rem = divmod(ms, 60_000)
-    seconds, millis = divmod(rem, 1000)
-    if minutes:
-        return f"{minutes}:{seconds:02d}.{millis:03d}"
-    return f"{seconds}.{millis:03d}s"
+    """毫秒转「分:秒」文本（与 :func:`format_clock` 同一格式）。"""
+    return format_clock(ms)
 
 
 def parse_duration(text: str) -> int:

@@ -42,6 +42,9 @@ from ui import styles
 
 #: 徽标配色（暂停琥珀只在这里出现，不进全局 QSS）
 PAUSE_AMBER = "#F0A22E"
+#: 「正在回放」的状态绿。**不取 styles.SUCCESS**：界面里的「成功色」在双色纪律下
+#: 已并入强调蓝，而蓝徽标贴在蓝底图标上看不见；这里固定用绿，仅限任务栏徽标。
+REPLAY_GREEN = "#30A46C"
 #: 回放暂停用的暗绿：比"正在回放"的状态绿压暗一档，一眼看出是停着的
 REPLAY_PAUSED_GREEN = "#1F7A57"
 
@@ -50,7 +53,7 @@ REPLAY_PAUSED_GREEN = "#1F7A57"
 BADGES: dict[str, tuple[str, str]] = {
     "recording": (styles.RECORD_RED, "dot"),
     "record_paused": (PAUSE_AMBER, "pause"),
-    "replaying": (styles.SUCCESS, "play"),
+    "replaying": (REPLAY_GREEN, "play"),
     "paused": (REPLAY_PAUSED_GREEN, "pause"),
 }
 

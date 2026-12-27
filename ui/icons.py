@@ -58,6 +58,8 @@ ICON_FIT = "fit"
 ICON_UNDO = "undo"
 ICON_REDO = "redo"
 ICON_ALIGN = "align"
+# —— 快捷输入页：密码框「显示 / 隐藏」（2026-12-27）——
+ICON_EYE = "eye"
 
 
 def paint_icon(painter: QPainter, name: str, rect: QRectF,
@@ -567,6 +569,18 @@ def _paint_align(painter: QPainter, box: QRectF, pen: QPen, color: QColor) -> No
         painter.drawLine(_r(box, 0.22, fy), _r(box, fx2, fy))
 
 
+def _paint_eye(painter: QPainter, box: QRectF, pen: QPen, color: QColor) -> None:
+    """眼睛：杏仁形眼眶 + 圆瞳（密码框「显示 / 隐藏」）。"""
+    painter.setPen(pen)
+    path = QPainterPath()
+    path.moveTo(_r(box, 0.08, 0.50))
+    path.cubicTo(_r(box, 0.32, 0.16), _r(box, 0.68, 0.16), _r(box, 0.92, 0.50))
+    path.cubicTo(_r(box, 0.68, 0.84), _r(box, 0.32, 0.84), _r(box, 0.08, 0.50))
+    painter.drawPath(path)
+    r = box.width() * 0.15
+    painter.drawEllipse(box.center(), r, r)
+
+
 _DRAWERS = {
     ICON_RECORD: _paint_record,
     ICON_CURSOR: _paint_cursor,
@@ -607,4 +621,5 @@ _DRAWERS = {
     ICON_UNDO: _paint_undo,
     ICON_REDO: _paint_redo,
     ICON_ALIGN: _paint_align,
+    ICON_EYE: _paint_eye,
 }

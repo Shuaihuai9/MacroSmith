@@ -67,13 +67,18 @@ def install_excepthook() -> None:
         text = "".join(traceback.format_exception(exc_type, exc_value, exc_tb))
         logging.getLogger("macrosmith").error("未捕获异常:\n%s", text)
         try:
+            from PySide6.QtCore import Qt
             from PySide6.QtWidgets import QMessageBox
 
-            QMessageBox.critical(
-                None, "MacroSmith 发生错误",
-                f"程序遇到未处理的错误：\n\n{exc_value}\n\n"
-                "详细信息已写入日志：%APPDATA%\\MacroSmith\\logs\\macrosmith.log",
-            )
+            # ★ 必须置顶：全屏遮罩（窗口捕获 / 映射编辑）带 WindowStaysOnTopHint，
+            # 普通弹窗会被它压在下面，鼠标点不到「确定」= 看起来卡死（2026-12-27 实测）。
+            box = QMessageBox(QMessageBox.Critical, "MacroSmith 发生错误",
+                              f"程序遇到未处理的错误：\n\n{exc_value}\n\n"
+                              "详细信息已写入日志：%APPDATA%\\MacroSmith\\logs\\macrosmith.log",
+                              QMessageBox.Ok)
+            box.setWindowFlag(Qt.WindowStaysOnTopHint, True)
+            box.setWindowModality(Qt.ApplicationModal)
+            box.exec()
         except Exception:
             pass
 
@@ -283,12 +288,24 @@ def run_startup_check(app, window, log) -> int:
     bindings_ok = (all(_parse_key(t) is not None for t in bound_tokens)
                    and len(set(bound_tokens)) == len(bound_tokens))
     from PySide6.QtCore import Qt
-    from PySide6.QtWidgets import QAbstractItemView, QWidget
+    from PySide6.QtWidgets import QAbstractItemView, QComboBox, QWidget
     from core.platform import get_backend
     from ui.main_window import (PAGE_KEYMAP, PAGE_QUICK, PAGE_SCRIPTS,
                                 PAGE_SETTINGS)
     from ui.styles import build_stylesheet
     from utils.win_utils import load_app_icon
+
+    def _remaining_dialogs_styled() -> bool:
+        """方案三之后步骤编辑并入属性面板，剩下的弹窗只有这两个。"""
+        from ui.name_dialog import NameInputDialog
+        from ui.time_dialog import DurationDialog
+
+        dialogs = (DurationDialog(1000, 1), NameInputDialog("自检", "输入名称："))
+        try:
+            return all(bool(dialog.styleSheet()) for dialog in dialogs)
+        finally:
+            for dialog in dialogs:
+                dialog.deleteLater()
 
     icon = load_app_icon()
     combo = window.script_name_edit
@@ -358,6 +375,13 @@ def run_startup_check(app, window, log) -> int:
                       if _quick_keys
                       else "尚未设置热键（可在页面上设置，或直接点页面按钮触发）")
 
+    from ui.map_editor import ACTION_COLUMNS, ALL_ACTIONS
+
+    map_editor_ok = (len(ALL_ACTIONS) == 17
+                     and [len(column) for column in ACTION_COLUMNS] == [6, 6, 5]
+                     and {name for name in dir(window.page_keymap)}
+                     >= {"edit_mapping_requested", "remove_mapping_requested"})
+
     checks = [
         ("窗口标题", window.windowTitle().startswith("宏匠"), window.windowTitle()),
         ("原生窗口边框", (not (window.windowFlags() & Qt.FramelessWindowHint))
@@ -372,49 +396,73 @@ def run_startup_check(app, window, log) -> int:
         ("快捷输入是独立一级页面", quick_page_ok,
          f"第 {PAGE_QUICK + 1} 页；设置顺延到第 {PAGE_SETTINGS + 1} 页"),
         ("按键映射页就绪", (window.pages.widget(PAGE_KEYMAP) is window.page_keymap
-                      and window.page_keymap.table.columnCount() == 6
-                      and hasattr(window.page_keymap, "chk_enabled")),
-         f"第 {PAGE_KEYMAP + 1} 页：目标窗口 + 总开关 + "
-         "触发键/动作/位置/鼠标键/时长/备注 6 列"),
+                      and window.page_keymap.table.columnCount() == 4
+                      and hasattr(window.page_keymap, "chk_enabled")
+                      and window.page_keymap.hover_op_count(0) == 2),
+         f"第 {PAGE_KEYMAP + 1} 页：左窗口映射列表 + 右当前绑定/总开关两段 + "
+         "触发键/动作/位置/行内操作（✎ ✕）4 列"),
+        ("映射编辑遮罩两态 + 17 项动作菜单",
+         map_editor_ok,
+         "右侧面板 list ↔ form；窗口内右键一层平铺 17 项动作；单击/双击当场绑定按键"),
         ("按键映射已接入热键钩子", window.hotkeys.map_wired
          or not get_backend().caps.window_scope,
          "复用同一个低级键盘钩子，分发顺序：功能热键 → 映射键 → 放行"),
         ("顶栏与 Tab 导航", (window.top_bar.height() == 52
-                        and window.tab_bar.height() == 40
-                        and len(window.tab_bar._buttons) == 4),
-         "52px 顶栏（wordmark + 脚本 chip + 主题/···/设置）+ 40px Tab 行"
-         "（脚本 / 步骤 / 按键映射 / 快捷输入）"),
-        ("顶栏三枚图标钮", all(hasattr(window.top_bar, n) for n in
-                         ("btn_theme", "btn_more", "btn_settings")),
-         "主题切换（日/月）· 「···」更多 · 设置（设置与关于不占 Tab）"),
+                        and window.tab_bar is window.top_bar.tab_bar
+                        and len(window.tab_bar._buttons) == 5
+                        and not hasattr(window, "stage")),
+         "52px 顶栏（wordmark + 脚本 chip + 未保存徽标 + 主题/···）内嵌 5 个文字 Tab"
+         "（步骤 / 脚本库 / 按键映射 / 快捷输入 / 设置）"),
+        ("顶栏主题钮与「···」", all(hasattr(window.top_bar, n) for n in
+                         ("btn_theme", "btn_more"))
+         and not hasattr(window.top_bar, "btn_settings"),
+         "主题切换（日/月）· 「···」更多（设置已是文字 Tab；关于不占 Tab）"),
         ("应用图标", icon is not None and not icon.isNull(),
          "assets/icon.ico" if icon is not None else "未加载"),
-        ("回放控制就绪", all(hasattr(page, n) for n in
-                        ("btn_play", "btn_stop_play", "loop_combo", "spin_rounds")),
-         "开始/停止回放 + 循环模式 + 轮数"),
-        ("模式下拉框在回放页", (window.mode_combo is page.mode_combo
-         and window.mode_combo not in window.page_record.findChildren(QWidget)),
-         "模式一/模式二切换紧跟「开始回放」按钮"),
+        ("传输条与回放控制就绪", (window.transport.height() == 54
+                              and window.transport.parentWidget() is window.content_host
+                              and window.btn_start_record is window.transport.btn_start_record
+                              and window.btn_start_play is window.transport.btn_start_play
+                              and all(hasattr(page, n) for n in
+                                      ("loop_combo", "spin_rounds", "set_playing",
+                                       "hover_op_count"))
+                              and not hasattr(page, "btn_play")),
+         "传输条 54px 常驻：录制 / 回放 / 暂停 / 停止在任何页面 1 击可达"
+         "（主舞台大圆钮已退场）"),
+        ("回放设置在传输条", (window.mode_combo is page.mode_combo
+         and window.mode_combo not in window.page_record.findChildren(QWidget)
+         and window.mode_combo in window.transport.play_settings_panel.findChildren(
+             QComboBox)),
+         "传输条「回放设置 ▾」弹出面板：模式一/模式二 · 循环 · 轮数"),
         ("循环回放设置", window.config.loop_mode in ("none", "fixed", "infinite"),
          f"模式={window.config.loop_mode} 轮数={window.config.loop_count}"),
-        ("「加载该脚本」按钮", page.btn_load.text() == "加载该脚本",
-         page.btn_load.text()),
+        ("脚本库行内操作", page.HOVER_OP_ACTIONS == ("load", "rename", "duplicate", "delete"),
+         "悬停出行内操作：加载 / 重命名 / 另存一份 / 删除；损坏脚本只留删除"),
         ("全局状态栏", (len(window.findChildren(QWidget, "StatusCard")) == 1
          and window.status_bar.parentWidget().parentWidget() is window.content_host),
          "只创建一次，挂在窗口底部，两个页面共享"),
         ("步骤编辑器就绪（列表）", (hasattr(window.event_list, "table")
                             and window.event_list.table.columnCount() == 5),
          "步骤列表（勾选 / 序号 / 类型 / 内容 / 时间），按步骤序号排序"),
-        ("步骤参数编辑入口", (hasattr(window.event_list, "btn_edit_step")
-                       and hasattr(window, "btn_duration")),
-         "详情卡「编辑这一步」+「···」菜单「重设总时长…」（改时间已并入「编辑这一步」弹窗）"),
-        ("脚本库就绪", page.table.columnCount() == 4,
-         f"{page.table.columnCount()} 列"),
+        ("步骤参数编辑入口", (hasattr(window, "step_inspector")
+                       and all(hasattr(window.step_inspector, name) for name in (
+                           "coord_edit", "btn_pick", "start_field", "duration_field",
+                           "btn_split", "btn_done"))
+                       and callable(window.split_step)
+                       and not hasattr(window, "edit_step_dialog")),
+         "步骤页右侧属性面板：点一行即出表单（坐标 / 取点 / 起始 / 持续 / 拆成单击），"
+         "改字段立即生效；不再有「编辑这一步」弹窗"),
+        ("脚本库就绪", (page.table.columnCount() == 5
+                     and hasattr(page, "hover_op_rect")
+                     and not hasattr(page, "preview_table")),
+         f"{page.table.columnCount()} 列（名称 / 步数 / 时长 / 修改时间 / 行内操作），点行即加载"),
         ("历史脚本下拉框", (not combo.isEditable()) and window.btn_new_script.isEnabled(),
          f"纯下拉选择（不可输入），已列出 {combo_scripts} 个脚本，旁边有「新建脚本」按钮"),
-        ("弹窗样式统一", "QSpinBox::up-button" in build_stylesheet()
-         and "QSpinBox::down-arrow" in build_stylesheet(),
-         "步骤编辑/时间/命名弹窗共用主界面 QSS，SpinBox 调节按钮已覆盖原生样式"),
+        ("弹窗样式统一", ("QSpinBox::up-button" in build_stylesheet()
+                       and "QSpinBox::down-arrow" in build_stylesheet()
+                       and _remaining_dialogs_styled()),
+         "剩下的弹窗只有「重设总时长」「脚本命名」，均套主界面 QSS，"
+         "SpinBox 调节按钮已覆盖原生样式"),
         ("自动合并开关", (window.page_settings.chk_merge_combo.isChecked()
                      and window.page_settings.chk_merge_multi.isChecked()),
          f"组合键={window.config.merge_combo} / 双击三击={window.config.merge_multi_click}"),
