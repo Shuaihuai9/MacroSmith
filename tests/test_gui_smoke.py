@@ -6497,3 +6497,65 @@ class TestClearIdleGapsUI:
         editor.set_editing_enabled(False)
         assert editor.btn_clear_gap.isEnabled() is False
         editor.set_editing_enabled(True)
+
+
+class TestUiNotesToTooltip:
+    """2026-12-29：界面上的成段备注收进悬浮提示，界面只留标题 + 控件。"""
+
+    @staticmethod
+    def _labels(root) -> str:
+        from PySide6.QtWidgets import QLabel
+        return "\n".join(w.text() for w in root.findChildren(QLabel))
+
+    def test_settings_cards_hang_notes_on_title(self, window):
+        from ui.info_dot import InfoDot
+        page = window.page_settings
+        dots = page.findChildren(InfoDot)
+        # 快捷键方案 / 智能合并 / 步骤编辑 三张卡各有一个说明入口
+        assert len(dots) >= 3
+        assert all(dot.tip_text().strip() for dot in dots)
+        joined = self._labels(page)
+        for gone in ("两个开关默认开启", "只影响步骤编辑页", "出厂",
+                     "立即生效；顶栏"):
+            assert gone not in joined
+
+    def test_quick_page_guide_moved_into_tooltip(self, window):
+        from ui.info_dot import InfoDot
+        page = window.page_quick
+        assert page.findChildren(InfoDot)
+        joined = self._labels(page)
+        assert "Emoji 会被丢弃" not in joined
+        assert "录制期间自动失效" not in joined
+        # 总开关未开时仍留一行短引导，不超过一行文字
+        assert 0 < len(page.lbl_first_run.text()) < 40
+
+    def test_key_map_and_library_hints_shortened(self, window):
+        keymap = window.page_keymap
+        assert len(keymap.lbl_list_empty.text()) < 30
+        assert len(keymap.lbl_empty.text()) < 40
+        joined = self._labels(keymap)
+        assert "一个窗口一份映射" not in joined
+        assert "一个窗口一份映射" in keymap.lbl_target.toolTip()
+
+        library = window.page_library
+        assert "点一行即加载" not in self._labels(library)
+        assert "点一行即加载" in library.table.toolTip()
+
+    def test_footer_hint_default_is_one_short_line(self, window):
+        editor = window.event_list
+        assert editor._FOOTER_HINT_DEFAULT == "单击选中 · 双击试执行 · 框选批量"
+        assert editor.footer_hint.text() == editor._FOOTER_HINT_DEFAULT
+        assert "双击 = 试执行" in editor.footer_hint.toolTip()
+
+    def test_info_icon_is_drawn_not_emoji(self):
+        from PySide6.QtCore import QRectF
+        from PySide6.QtGui import QImage
+        from ui import icons
+        image = QImage(32, 32, QImage.Format_ARGB32)
+        image.fill(0)
+        painter = QPainter(image)
+        icons.paint_icon(painter, icons.ICON_INFO, QRectF(0, 0, 32, 32), "#888888")
+        painter.end()
+        # 自绘小标必须真的落笔（有非透明像素），不是空图标
+        assert any(QColor(image.pixel(x, y)).alpha() > 0
+                   for x in range(32) for y in range(32))

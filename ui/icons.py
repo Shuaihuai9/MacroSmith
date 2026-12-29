@@ -60,6 +60,8 @@ ICON_REDO = "redo"
 ICON_ALIGN = "align"
 # —— 快捷输入页：密码框「显示 / 隐藏」（2026-12-27）——
 ICON_EYE = "eye"
+# —— 卡片标题后的说明入口（2026-12-29 说明文字收进悬浮提示）——
+ICON_INFO = "info"
 
 
 def paint_icon(painter: QPainter, name: str, rect: QRectF,
@@ -581,6 +583,21 @@ def _paint_eye(painter: QPainter, box: QRectF, pen: QPen, color: QColor) -> None
     painter.drawEllipse(box.center(), r, r)
 
 
+def _paint_info(painter: QPainter, box: QRectF, pen: QPen, color: QColor) -> None:
+    """信息：一个圆圈 + 上圆点 + 下竖笔（卡片说明收进悬浮提示后的入口）。"""
+    painter.setPen(pen)
+    painter.setBrush(Qt.NoBrush)
+    inset = box.width() * 0.08
+    painter.drawEllipse(box.adjusted(inset, inset, -inset, -inset))
+    painter.drawLine(_r(box, 0.50, 0.46), _r(box, 0.50, 0.72))
+    r = box.width() * 0.05
+    painter.setBrush(color)
+    painter.setPen(Qt.NoPen)
+    painter.drawEllipse(_r(box, 0.50, 0.31), r, r)
+    painter.setPen(pen)
+    painter.setBrush(Qt.NoBrush)
+
+
 _DRAWERS = {
     ICON_RECORD: _paint_record,
     ICON_CURSOR: _paint_cursor,
@@ -622,4 +639,5 @@ _DRAWERS = {
     ICON_REDO: _paint_redo,
     ICON_ALIGN: _paint_align,
     ICON_EYE: _paint_eye,
+    ICON_INFO: _paint_info,
 }

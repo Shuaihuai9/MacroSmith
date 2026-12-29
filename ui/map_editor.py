@@ -548,13 +548,9 @@ class MapEditorOverlay(WindowCaptureOverlay):
 
         self._list = QListWidget(page)
         self._list.setMinimumHeight(120)
+        self._list.setToolTip("点一行进入编辑；或到窗口里右键某个坐标，插入新动作。")
         self._list.itemClicked.connect(lambda item: self.edit_mapping(self._list.row(item)))
         layout.addWidget(self._list, 1)
-
-        tip = QLabel("点一行进入编辑；或到窗口里右键某个坐标，插入新动作。", page)
-        tip.setObjectName("Muted")
-        tip.setWordWrap(True)
-        layout.addWidget(tip)
 
         foot = QWidget(self._panel)
         foot_row = QHBoxLayout(foot)
@@ -665,6 +661,8 @@ class MapEditorOverlay(WindowCaptureOverlay):
         self._btn_pick = QPushButton("取点", body)
         self._btn_pick.setObjectName("SecondaryButton")
         self._btn_pick.setCursor(Qt.PointingHandCursor)
+        self._btn_pick.setToolTip(
+            "点一下窗口里的目标位置即取点；\n也可以直接拖动窗口里的定位圈微调位置。")
         self._btn_pick.clicked.connect(lambda: self._arm_pick("start"))
         point.addWidget(self._btn_pick)
         point_box = QWidget(body)
@@ -679,15 +677,13 @@ class MapEditorOverlay(WindowCaptureOverlay):
         self._btn_pick_end = QPushButton("取终点", body)
         self._btn_pick_end.setObjectName("SecondaryButton")
         self._btn_pick_end.setCursor(Qt.PointingHandCursor)
+        self._btn_pick_end.setToolTip(
+            "点一下窗口里的终点即取点；\n也可以直接拖动窗口里的定位圈微调位置。")
         self._btn_pick_end.clicked.connect(lambda: self._arm_pick("end"))
         end.addWidget(self._btn_pick_end)
         end_box = QWidget(body)
         end_box.setLayout(end)
         form.addWidget(self._row("终点", end_box, body, "end"))
-        tip = QLabel("也可以直接拖动窗口里的定位圈微调位置。", body)
-        tip.setObjectName("Muted")
-        tip.setWordWrap(True)
-        form.addWidget(self._row("", tip, body, "pos_tip"))
 
         self._edit_note = QLineEdit(body)
         self._edit_note.setMaxLength(km.MAX_NOTE_LEN)
@@ -1207,7 +1203,6 @@ class MapEditorOverlay(WindowCaptureOverlay):
             "pos_title": kind not in km.KEYBOARD_KINDS,
             "pos": mouse,
             "end": kind == km.KIND_DRAG,
-            "pos_tip": mouse,
         }
         for key, widget in self._rows.items():
             widget.setVisible(visible.get(key, True))

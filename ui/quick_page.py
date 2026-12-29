@@ -40,9 +40,22 @@ from PySide6.QtWidgets import (QCheckBox, QComboBox, QFrame, QHBoxLayout,
 from core.config import QUICK_PASSWORD_SLOTS
 from ui import icons, styles
 from ui.event_list import _make_icon
+from ui.info_dot import InfoDot
 from ui.toggle_button import ToggleButton
 from ui.settings import HotkeyEdit
 from ui.spin_box import NumberField
+
+#: 卡 1「快捷输入」的完整说明（2026-12-29 收进标题小标的悬浮提示，不再常驻显示）。
+QUICK_CARD_TIP = (
+    "首次使用请先打开右上角的总开关：打开即生效、并一直保持。"
+    "没打开时这里设的键完全是普通按键，宏匠不会占用它们。\n\n"
+    "· 只敲英文字母、数字和半角符号；中文、全角标点与 Emoji 会被丢弃"
+    "（密码、验证码、邮箱、URL 都在这个范围内）。\n"
+    "· 不受输入法、键盘布局与 CapsLock 影响：敲进去的就是你填的字符。\n"
+    "· 槽留空或热键未设置，则不占键；密码以 DPAPI + 附加熵加密保存，"
+    "只有宏匠能解出明文。\n"
+    "· 录制期间自动失效：热键与敲出的字符都不会进入脚本。"
+)
 
 #: 输入通道下拉项：``(显示文字, 写入 config 的值)``。
 #:
@@ -126,14 +139,18 @@ class QuickInputPage(QWidget):
     # 构建
     # ==================================================================
     @staticmethod
-    def _card(title: str) -> tuple[QWidget, QVBoxLayout]:
+    def _card(title: str, tip: str = "") -> tuple[QWidget, QVBoxLayout]:
         card = QWidget()
         card.setObjectName("Card")
         head = QHBoxLayout()
         head.setSpacing(8)
         label = QLabel(title, card)
         label.setObjectName("CardTitle")
+        if tip:
+            label.setToolTip(tip)
         head.addWidget(label)
+        if tip:
+            head.addWidget(InfoDot(tip, card), 0, Qt.AlignVCenter)
         box = QVBoxLayout(card)
         box.setContentsMargins(14, 12, 14, 12)
         box.setSpacing(10)
@@ -142,7 +159,7 @@ class QuickInputPage(QWidget):
 
     def _build_main_card(self) -> QWidget:
         """卡 1「快捷输入」：标题行带总开关两段；下面是剪贴板一行 + 三个密码槽。"""
-        card, box = self._card("快捷输入")
+        card, box = self._card("快捷输入", tip=QUICK_CARD_TIP)
         head = box.itemAt(0).layout()
 
         # 总开关的状态与信号仍走隐藏的 chk_enabled（外部 API 不变）；
@@ -170,9 +187,9 @@ class QuickInputPage(QWidget):
             lambda index: self.chk_enabled.setChecked(index == 1))
         head.addWidget(self.switch_enabled)
 
+        # 总开关没开时的一行状态引导（2026-12-29 由两行说明缩成一行）
         self.lbl_first_run = QLabel(
-            "首次使用请先打开右上角的总开关：打开即生效、并一直保持。"
-            "没打开时这里设的键完全是普通按键，宏匠不会占用它们。", card)
+            "总开关未开：这些键现在是普通按键，点右上角打开即生效。", card)
         self.lbl_first_run.setObjectName("Hint")
         self.lbl_first_run.setWordWrap(True)
         box.addWidget(self.lbl_first_run)
@@ -202,16 +219,8 @@ class QuickInputPage(QWidget):
         for index, slot in enumerate(QUICK_PASSWORD_SLOTS, start=1):
             box.addWidget(self._build_password_row(index, slot, card))
 
-        guide = QLabel(
-            "· 只敲英文字母、数字和半角符号；中文、全角标点与 Emoji 会被丢弃"
-            "（密码、验证码、邮箱、URL 都在这个范围内）。\n"
-            "· 不受输入法、键盘布局与 CapsLock 影响：敲进去的就是你填的字符。\n"
-            "· 槽留空或热键未设置，则不占键；密码以 DPAPI + 附加熵加密保存，"
-            "只有宏匠能解出明文。\n"
-            "· 录制期间自动失效：热键与敲出的字符都不会进入脚本。", card)
-        guide.setObjectName("Muted")
-        guide.setWordWrap(True)
-        box.addWidget(guide)
+        # 2026-12-29：原来这里四行「原理说明」已收进卡片标题的小标 tooltip
+        # （见 QUICK_CARD_TIP），界面只留标题 + 控件。
         return card
 
     def _build_password_row(self, index: int, slot: str, parent: QWidget) -> QWidget:
@@ -273,7 +282,7 @@ class QuickInputPage(QWidget):
         self.chk_click.setToolTip(
             "QQ、腾讯微云、WeGame 的登录框是页面内输入框：只有收到真实的鼠标\n"
             "按下，它们才把键盘焦点交给那个框；不点就会把敲进去的字直接丢掉。\n\n"
-            "代价是**指针必须放在要输入的框上**，和参考工具的使用方式一样。\n"
+            "代价是指针必须放在要输入的框上，和参考工具的使用方式一样。\n"
             "普通输入框里嫌麻烦，可以取消勾选。")
         box.addWidget(self.chk_click)
 
@@ -324,12 +333,8 @@ class QuickInputPage(QWidget):
         delay_row.addStretch(1)
         box.addLayout(delay_row)
 
-        note = QLabel(
-            "普通输入框保持「自动」即可；QQ、WeGame 这类页面内登录框敲不进字时，"
-            "勾选「敲字前先点一下左键」并把指针放在输入框上。", card)
-        note.setObjectName("Hint")
-        note.setWordWrap(True)
-        box.addWidget(note)
+        # 2026-12-29：原来这里一行「普通输入框保持自动即可…」已并入
+        # 「敲字前先点一下左键」的 tooltip，界面不再常驻。
         return card
 
     @staticmethod

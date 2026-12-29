@@ -275,8 +275,7 @@ class EventListWidget(QWidget):
     row_action = Signal(str, int)        # 行内悬停操作：(edit / up / down / delete, 行号)
 
     # 底部提示行平时显示的通用操作说明（置灰「清除空时间」时会被换成原因）
-    _FOOTER_HINT_DEFAULT = (
-        "单击 = 选中并编辑 · 双击 = 试执行这步 · 框选 = 批量 · 悬停行尾出 ✎ ↑ ↓ ✕")
+    _FOOTER_HINT_DEFAULT = "单击选中 · 双击试执行 · 框选批量"
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -453,6 +452,10 @@ class EventListWidget(QWidget):
         #（置灰按钮在 Qt 里收不到悬停事件，tooltip 弹不出来，只能靠这行）。
         self.footer_hint = QLabel(self._FOOTER_HINT_DEFAULT)
         self.footer_hint.setObjectName("Hint")
+        # 完整操作说明放悬停（2026-12-29：常驻只留最短一句）
+        self.footer_hint.setToolTip(
+            "单击 = 选中并编辑这一步；双击 = 试执行这步；框选 = 批量勾选。\n"
+            "悬停行尾会出现编辑 / 上移 / 下移 / 删除按钮。")
         card_layout.addWidget(self.footer_hint)
 
         layout.addWidget(card, 1)

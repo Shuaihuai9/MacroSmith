@@ -231,13 +231,13 @@ class ScriptManagerPage(QWidget):
         for button in (self.btn_new, self.btn_refresh, self.btn_release):
             tools.addWidget(button)
         tools.addStretch(1)
-        hint = QLabel("点一行即加载 · 悬停出行内操作 · 红字「文件损坏」的脚本只能删除",
-                      card)
-        hint.setObjectName("Muted")
-        tools.addWidget(hint)
         card_layout.addLayout(tools)
 
         self.table = QTableWidget(0, 5, card)
+        # 2026-12-29：原来按钮行右侧那一行提示已收进表格的悬浮提示
+        self.table.setToolTip(
+            "点一行即加载该脚本；悬停行尾出现编辑 / 删除按钮；\n"
+            "红字「文件损坏」的脚本只能删除。")
         self.table.setObjectName("ScriptTable")
         self.table.setHorizontalHeaderLabels(["名称", "步数", "时长", "修改时间", "操作"])
         self._setup_table(self.table)

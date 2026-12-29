@@ -14,7 +14,7 @@
 
 
 from PySide6.QtCore import QSize, Qt, Signal
-from PySide6.QtGui import QKeyEvent, QPainter
+from PySide6.QtGui import QKeyEvent
 from PySide6.QtWidgets import (QCheckBox, QComboBox, QDoubleSpinBox,
                                QFormLayout, QGridLayout, QHBoxLayout, QToolButton,
                                QLabel, QLineEdit, QPushButton,
@@ -23,6 +23,7 @@ from PySide6.QtWidgets import (QCheckBox, QComboBox, QDoubleSpinBox,
 from core.config import HOTKEY_LABELS
 from core.hotkey_manager import display_name, normalize_token, probe_hotkey
 from ui import styles
+from ui.info_dot import InfoDot
 from ui.spin_box import NumberField
 
 
@@ -38,6 +39,34 @@ def _unit_row(field: QWidget, unit: str) -> QWidget:
     lay.addWidget(lbl)
     lay.addStretch(1)
     return row
+
+
+# ---------------------------------------------------------------------------
+# 卡片说明（2026-12-29 用户要求：界面上的备注说明简化后收进悬浮提示，
+# 不常驻显示。文案挂到卡片标题后面的 14px 小标上，鼠标停上去才出现。）
+# ---------------------------------------------------------------------------
+PROFILE_TIP = (
+    "出厂不占用任何按键：选一个现成的方案，或者直接去改下面某一个键。\n\n"
+    "第一次改键时，当前方案会自动另存为一个新方案（名字叫「我的热键」），"
+    "之后的改动都写进那个方案里，内置方案不会被改坏。\n\n"
+    "留空的框表示「这个功能没有热键」，可以照常点按钮操作；"
+    "同一个键被两个功能占用时，两个框都会标红。"
+)
+
+MERGE_TIP = (
+    "步骤列表的显示方式：把连续的几个原始事件合并成一步。\n\n"
+    "两个开关默认开启；关闭后保持原有拆分记录方式"
+    "（组合键显示为「Ctrl 按下 / V 按下并释放 / Ctrl 释放」三步）。\n\n"
+    "改动会立刻对当前列表生效；保存脚本后重新载入仍按当时的开关合并。\n\n"
+    "手工拆分过的步骤不会被再次合并，编辑结果会被尊重。"
+)
+
+IDLE_TIP = (
+    "「清除空时间」把勾选步骤之间没动作的死等压短，正常节奏一格不动。\n\n"
+    "只影响步骤编辑页那个按钮的行为，不影响录制和回放；"
+    "清除时只压超长空档并留出保留间隔，短空档与步骤内部节奏原样保留。\n\n"
+    "这块设置改动后立即生效，不用重启。"
+)
 
 
 def system_double_click_ms(default: int = 500) -> int:
@@ -230,22 +259,6 @@ class HotkeyEdit(QLineEdit):
 
 
 
-class _ElideLabel(QLabel):
-    """单行标签：放不下时右侧打省略号（完整文字在 tooltip 里）。"""
-
-    def __init__(self, text: str, parent: QWidget | None = None) -> None:
-        super().__init__(text, parent)
-        self.setObjectName("Hint")
-        self.setToolTip(text)
-        self.setMinimumWidth(60)
-
-    def paintEvent(self, event) -> None:  # noqa: N802 - Qt 命名
-        painter = QPainter(self)
-        metrics = painter.fontMetrics()
-        text = metrics.elidedText(self.text(), Qt.ElideRight, self.width())
-        painter.drawText(self.rect(), int(Qt.AlignVCenter | Qt.AlignLeft), text)
-
-
 class SettingsPage(QWidget):
     """设置页。"""
 
@@ -284,9 +297,8 @@ class SettingsPage(QWidget):
         layout.setSpacing(styles.CARD_SPACING)
 
         # 卡 1「快捷键方案」：方案下拉 + 热键字段（两列）+ 热键独占
-        card, box = self._card("快捷键方案")
+        card, box = self._card("快捷键方案", tip=PROFILE_TIP)
         box.addLayout(self._build_profile_row(card))
-        box.addWidget(self._profile_hint(card))
         box.addWidget(self._divider(card))
         box.addLayout(self._build_hotkey_grid(card))
         box.addWidget(self._divider(card))
@@ -360,10 +372,7 @@ class SettingsPage(QWidget):
         layout.addWidget(card)
 
         # 卡 3「智能合并」
-        card, box = self._card("智能合并")
-        sub = QLabel("步骤列表的显示方式：把连续的几个原始事件合并成一步", card)
-        sub.setObjectName("Hint")
-        box.addWidget(sub)
+        card, box = self._card("智能合并", tip=MERGE_TIP)
 
         self.chk_merge_combo = QCheckBox("自动合并组合键")
         self.chk_merge_combo.setToolTip(
@@ -417,24 +426,10 @@ class SettingsPage(QWidget):
         box.addLayout(sys_row)
         for spin in (self.spin_merge_gap, self.spin_merge_tol):
             spin.valueChanged.connect(self._emit_merge_thresholds)
-
-        merge_hint = QLabel(
-            "· 两个开关默认开启；关闭后保持原有拆分记录方式"
-            "（组合键显示为「Ctrl 按下 / V 按下并释放 / Ctrl 释放」三步）。\n"
-            "· 改动会立刻对当前列表生效；保存脚本后重新载入仍按当时的开关合并。\n"
-            "· 手工拆分过的步骤不会被再次合并，编辑结果会被尊重。"
-        )
-        merge_hint.setObjectName("Muted")
-        merge_hint.setWordWrap(True)
-        box.addWidget(merge_hint)
         layout.addWidget(card)
 
         # 卡 3.5「步骤编辑」（2026-12-29 清除空时间）
-        card, box = self._card("步骤编辑")
-        sub = QLabel("「清除空时间」按钮：把勾选步骤之间没动作的死等压短，"
-                     "正常节奏一格不动", card)
-        sub.setObjectName("Hint")
-        box.addWidget(sub)
+        card, box = self._card("步骤编辑", tip=IDLE_TIP)
 
         form_idle = QFormLayout()
         form_idle.setLabelAlignment(Qt.AlignLeft | Qt.AlignVCenter)
@@ -459,14 +454,6 @@ class SettingsPage(QWidget):
         for spin in (self.spin_idle_threshold, self.spin_idle_keep):
             spin.valueChanged.connect(self._emit_idle_gap)
         box.addLayout(form_idle)
-
-        idle_hint = QLabel(
-            "· 只影响步骤编辑页「清除空时间」按钮的行为，不影响录制和回放。\n"
-            "· 清除只压超长空档，并留出保留间隔；短空档与步骤内部节奏原样保留。"
-        )
-        idle_hint.setObjectName("Muted")
-        idle_hint.setWordWrap(True)
-        box.addWidget(idle_hint)
         layout.addWidget(card)
 
         # 卡 4「界面」
@@ -481,14 +468,13 @@ class SettingsPage(QWidget):
         self.combo_theme.setFixedWidth(160)
         self.combo_theme.setToolTip(
             "深色 / 浅色外观。选「跟随系统」时按 Windows 的深浅色应用模式自动确定，\n"
-            "切换系统主题后需重新启动宏匠才会跟上。")
+            "切换系统主题后需重新启动宏匠才会跟上。\n\n"
+            "选完立即生效；顶栏的日 / 月按钮也能切换。")
         for key, label in self._THEME_ITEMS:
             self.combo_theme.addItem(label, key)
         self.combo_theme.currentIndexChanged.connect(self._on_theme_changed)
         row.addWidget(self.combo_theme)
-        tip = QLabel("立即生效；顶栏的日 / 月按钮也能切换", card)
-        tip.setObjectName("Hint")
-        row.addWidget(tip, 1)
+        row.addStretch(1)
         box.addLayout(row)
         layout.addWidget(card)
         layout.addStretch(1)
@@ -514,16 +500,29 @@ class SettingsPage(QWidget):
     # 卡片骨架
     # ------------------------------------------------------------------
     @staticmethod
-    def _card(title: str) -> tuple[QWidget, QVBoxLayout]:
-        """一张卡：标题 + 内容区（与其它页面同一套 ``Card`` / ``CardTitle``）。"""
+    def _card(title: str, tip: str = "") -> tuple[QWidget, QVBoxLayout]:
+        """一张卡：标题 + 内容区（与其它页面同一套 ``Card`` / ``CardTitle``）。
+
+        ``tip`` 非空时在标题后挂一个 14px 小标，成段说明收进它的悬浮提示
+        （2026-12-29：界面上不再常驻说明文字）。
+        """
         card = QWidget()
         card.setObjectName("Card")
         box = QVBoxLayout(card)
         box.setContentsMargins(14, 12, 14, 12)
         box.setSpacing(10)
+        row = QHBoxLayout()
+        row.setContentsMargins(0, 0, 0, 0)
+        row.setSpacing(6)
         label = QLabel(title, card)
         label.setObjectName("CardTitle")
-        box.addWidget(label)
+        if tip:
+            label.setToolTip(tip)
+        row.addWidget(label)
+        if tip:
+            row.addWidget(InfoDot(tip, card), 0, Qt.AlignVCenter)
+        row.addStretch(1)
+        box.addLayout(row)
         return card, box
 
     @staticmethod
@@ -534,10 +533,19 @@ class SettingsPage(QWidget):
         return line
 
     def _build_hotkey_grid(self, parent: QWidget) -> QGridLayout:
-        """全局热键字段：两列，每格「功能名 · 热键框 · 一句说明（放不下就省略号）。"""
+        """全局热键字段：两列，每格「功能名 · 热键框」。
+
+        2026-12-29 用户要求把每格右侧那句灰色说明删掉——说明挂在这两个控件的
+        tooltip 上（``describe`` 来自 ``HOTKEY_LABELS``），鼠标停上去才出现。
+        """
         grid = QGridLayout()
-        grid.setHorizontalSpacing(18)
+        grid.setHorizontalSpacing(36)
         grid.setVerticalSpacing(8)
+        # 两列按内容宽紧排（不再各占 50%），余量全给右侧空列——否则第二列被推到
+        # 卡片中线，中间空一大片（2026-12-29 用户看图反馈「横距拉近点」）
+        grid.setColumnStretch(0, 0)
+        grid.setColumnStretch(1, 0)
+        grid.setColumnStretch(2, 1)
         columns = 2
         for index, (action, (label, describe)) in enumerate(HOTKEY_LABELS.items()):
             cell = QWidget(parent)
@@ -550,14 +558,13 @@ class SettingsPage(QWidget):
             row.addWidget(name)
             # 出厂是空串：没选方案时这些框就是空的（= 该功能没有热键）
             edit = HotkeyEdit("", cell)
-            edit.setMinimumWidth(150)
+            edit.setFixedWidth(170)
             edit.setToolTip(describe)
             # 改键要通知主窗口：它负责「第一次改键时自动另存为新方案」
             edit.key_captured.connect(lambda _token, a=action: self.hotkey_edited.emit(a))
             self._edits[action] = edit
             row.addWidget(edit)
-            tip = _ElideLabel(describe, cell)
-            row.addWidget(tip, 1)
+            row.addStretch(1)
             grid.addWidget(cell, index // columns, index % columns)
         return grid
 
@@ -594,20 +601,6 @@ class SettingsPage(QWidget):
         row.addWidget(self.btn_profile_delete)
         row.addStretch(1)
         return row
-
-    @staticmethod
-    def _profile_hint(parent: QWidget) -> QLabel:
-        # ★ 强调用 <b>，不要用 markdown 的 **：QLabel 不认 markdown，
-        #   以前这里写的是 ``**不占用任何按键**``，界面上会把星号原样显示出来。
-        hint = QLabel(
-            "· 出厂<b>不占用任何按键</b>：选一个现成的方案，或者直接去改下面某一个键。\n"
-            "· 第一次改键时，当前方案会<b>自动另存为一个新方案</b>（名字叫「我的热键」），"
-            "之后的改动都写进那个方案里，内置方案不会被改坏。\n"
-            "· 留空的框表示「这个功能没有热键」，可以照常点按钮操作；"
-            "同一个键被两个功能占用时，两个框都会标红。", parent)
-        hint.setObjectName("Hint")
-        hint.setWordWrap(True)
-        return hint
 
     def _build_exclusive(self, parent: QWidget) -> QHBoxLayout:
         row = QHBoxLayout()

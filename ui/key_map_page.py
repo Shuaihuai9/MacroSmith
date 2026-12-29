@@ -46,6 +46,14 @@ _COLUMNS = ("触发键", "动作", "位置", "")
 #: 冲突行的标记文字（动作后面红字）
 CONFLICT_TEXT = "与全局热键冲突 — 不可用"
 
+#: 明细卡的完整说明（2026-12-29 收进标题与表格的悬浮提示，不再常驻显示）
+MAP_DETAIL_TIP = (
+    "一个窗口一份映射：窗口在前台时按下映射键，动作立刻发生，而且窗口本身收不到这个键；"
+    "切到别的窗口，这些键恢复成普通按键。\n\n"
+    "位置按窗口内的比例记录，窗口挪了、拉大拉小都还点得准。\n\n"
+    "悬停一行可改这一条或删除（行尾出现编辑 / 删除按钮）。"
+)
+
 #: 明细行角色标记（写在整行每一格上，自绘代理据此决定底色 / 红字）
 ROLE_HOVER = Qt.UserRole + 1
 ROLE_CONFLICT = Qt.UserRole + 2
@@ -298,8 +306,7 @@ class KeyMapPage(QWidget):
         box.addWidget(self.list_maps, 1)
 
         self.lbl_list_empty = QLabel(
-            "还没有保存过映射。点「＋ 选择新窗口」，在遮罩上点一下目标窗口，"
-            "右键选动作、绑定按键后「完成编辑」。", card)
+            "点「＋ 选择新窗口」添加第一个映射。", card)
         self.lbl_list_empty.setObjectName("Hint")
         self.lbl_list_empty.setWordWrap(True)
         box.addWidget(self.lbl_list_empty)
@@ -330,6 +337,8 @@ class KeyMapPage(QWidget):
         head.setSpacing(8)
         self.lbl_target = QLabel("当前绑定：未绑定窗口", card)
         self.lbl_target.setObjectName("CardTitle")
+        # 2026-12-29：卡片底部的成段说明收进标题 / 表格的悬浮提示
+        self.lbl_target.setToolTip(MAP_DETAIL_TIP)
         head.addWidget(self.lbl_target, 1)
         self.lbl_count = QLabel("", card)
         self.lbl_count.setObjectName("Hint")
@@ -382,8 +391,7 @@ class KeyMapPage(QWidget):
         box.addWidget(self.table, 1)
 
         self.lbl_empty = QLabel(
-            "这个窗口还没有映射。点「⌖ 在窗口上编辑映射…」→ 在窗口里右键选动作 → "
-            "绑定按键 →「完成编辑」。", card)
+            "还没有映射：点「在窗口上编辑映射…」开始。", card)
         self.lbl_empty.setObjectName("Hint")
         self.lbl_empty.setWordWrap(True)
         box.addWidget(self.lbl_empty)
@@ -409,14 +417,6 @@ class KeyMapPage(QWidget):
         foot.addWidget(self.btn_edit)
         foot.addStretch(1)
         box.addLayout(foot)
-
-        explain = QLabel(
-            "一个窗口一份映射：窗口在前台时按下映射键，动作立刻发生，而且窗口本身收不到这个键；"
-            "切到别的窗口，这些键恢复成普通按键。位置按窗口内的比例记录，窗口挪了、"
-            "拉大拉小都还点得准。悬停一行可 ✎ 改这一条、✕ 删除。", card)
-        explain.setObjectName("Muted")
-        explain.setWordWrap(True)
-        box.addWidget(explain)
         return card
 
     @staticmethod
@@ -446,7 +446,9 @@ class KeyMapPage(QWidget):
         ``ready`` 表示"绑定的窗口现在找得到"，找不到才用红色警告。
         """
         self.lbl_target.setText(f"当前绑定：{text or '未绑定窗口'}")
-        self.lbl_target.setToolTip(text or "")
+        # 窗口提示 + 卡片说明共用一个 tooltip（说明不再常驻在卡底）
+        self.lbl_target.setToolTip(
+            f"{text}\n\n{MAP_DETAIL_TIP}" if text else MAP_DETAIL_TIP)
         self.lbl_target.setStyleSheet(
             "" if (ready or not bound) else f"color: {styles.DANGER};")
         self.btn_edit.setText("在窗口上编辑映射…" if bound else "在窗口上编辑映射…（先选窗口）")
