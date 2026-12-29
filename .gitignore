@@ -23,7 +23,20 @@ PROJECT_BIBLE.md
 # 忽略 GUI 设计规范与方案文件（只留在本地工作副本，不入库/不上传 GitHub）
 DESIGN_LANGUAGE.md
 gui_redesign/
+gui_redesign2/
 macrosmith-window-scope-plan/
+# 其它方案稿 / 原型页：任何 HTML 方案页、preview 图都不入库
+*.proposal.html
+
+# ===== 入库范围规矩（2026-12-29 用户定的，改之前先看 PROJECT_BIBLE §0.0.1）=====
+# 唯一本地库就是这个目录（F:\Code\MacroSmith）。
+# 从 D:\WorkBuddy\MacroSmith 工作区往这里同步时，只带「软件本体」文件：
+#   main.py / core / ui / utils / tests / tools / assets / docs /
+#   installer/MacroSmith.iss / 构建与启动脚本 / README / LICENSE /
+#   requirements.txt / conftest.py / MacroSmith.spec
+# 不是软件本体的东西（方案稿、提示词、交接文档、第三方小工具、运行期数据、
+# 构建产物、缓存日志）一律不复制过来；万一已经落在本目录，就写在这份文件里，
+# 注释写明「本地保留，不入库」，保证 git status --short 永远为空。
 
 # 忽略运行时数据（根目录的 data 文件夹）
 data/
@@ -36,3 +49,7 @@ config.json
 # 用户自己的热键套（跟着 config.json 落在同一目录；开发时就是仓库根目录）。
 # 这是「用户电脑上的个人按键习惯」，不是源码，别跟着代码入库。
 hotkey_sets/
+
+# 窗口内的按键映射（同样跟着 config.json 落在仓库根目录）：存的是本机窗口标题与绑定，
+# 属于用户机器状态，不入库。本地保留。
+maps/
