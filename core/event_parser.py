@@ -1691,6 +1691,57 @@ def compact_step_gaps(events: Sequence[dict[str, Any]]) -> list[dict[str, Any]]:
     return layout_with_gaps(events, [0] * len(steps))
 
 
+def idle_gap_info(steps: Sequence[Step], selected: Sequence[int],
+                  threshold_ms: int) -> list[tuple[int, int]]:
+    """列出勾选步骤里「超过阈值的空档」：``[(步骤下标, 空档毫秒)]``。
+
+    「清除空时间」（2026-12-29）的预览与执行共用这一份判定：
+    * 只看**勾选**步骤与上一步之间的空档（勾选第 0 行时含开头空档）；
+    * 只统计 ``>= threshold_ms`` 的死等，短间隔不算；
+    * 空档定义与 :func:`step_gaps` 一致（本步 t_start - 上一步 t_end）。
+    """
+    checked = sorted({int(i) for i in selected if 0 <= i < len(steps)})
+    if not checked:
+        return []
+    gaps = step_gaps(steps)
+    return [(i, gaps[i]) for i in checked
+            if gaps[i] >= max(1, int(threshold_ms))]
+
+
+def trim_idle_gaps(steps: Sequence[Step], selected: Sequence[int],
+                   threshold_ms: int, keep_ms: int
+                   ) -> tuple[list[dict[str, Any]], list[tuple[int, int]]]:
+    """把勾选步骤前的超阈值空档压到 ``keep_ms``（「清除空时间」）。
+
+    处理规则
+    --------
+    * **只动超阈值的死等**：空档 ``>= threshold_ms`` 才压到 ``keep_ms``；
+    * **其余一格不动**：短空档、未勾选区域的空档、每一步内部的事件时序
+      与动作时长全部原样保留（与「缩短时间」的全局按比例缩放完全不同）；
+    * 保留间隔不会把空档**拉长**：空档本来就不大于 ``keep_ms`` 时跳过；
+    * 步骤数量、顺序、内容都不变——勾选状态可以原样带过编辑。
+
+    返回 ``(重排时间戳后的事件序列, 清除清单)``，清单同
+    :func:`idle_gap_info`；没有任何可清空档时抛 :class:`StepEditError`。
+    """
+    checked = sorted({int(i) for i in selected if 0 <= i < len(steps)})
+    if not checked:
+        raise StepEditError("请先勾选要清除空时间的步骤")
+    threshold_ms = max(1, int(threshold_ms))
+    keep_ms = max(0, int(keep_ms))
+    gaps = step_gaps(steps)
+    trimmed = [(i, gaps[i]) for i in checked
+               if gaps[i] >= threshold_ms and gaps[i] > keep_ms]
+    if not trimmed:
+        raise StepEditError(
+            f"选中的步骤里没有超过 {threshold_ms / 1000:g} 秒的空档")
+    new_gaps = list(gaps)
+    for i, gap in trimmed:
+        new_gaps[i] = keep_ms
+    events = steps_to_events(steps)
+    return _renormalize(events, new_gaps), trimmed
+
+
 def extract_step_events(steps: Sequence[Step],
                         indices: Sequence[int]) -> list[dict[str, Any]]:
     """抽出若干步骤的事件（深拷贝），时间平移到 0 起始，供复制/剪切/粘贴。

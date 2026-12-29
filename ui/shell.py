@@ -3,7 +3,7 @@
 方案三「工作台」（2026-12-27，``gui_redesign2/index.html`` 的 ``mainP3``）：
 
     ┌ 顶栏 52px：宏匠 │ 脚本 chip ▾ │ 未保存 ……  [步骤][脚本库][按键映射][快捷输入][设置] │ ☾ ··· ┐
-    ├ 传输条 54px：● 录制  ▶ 回放  ‖ 暂停  ■ 停止   ● 空闲 · 7 步 · 1.48s        [回放设置 ▾] ┤
+    ├ 传输条 54px：● 录制  ▶ 回放  ‖ 暂停  ■ 停止   ● 空闲 · 7 步 · 1.48s     循环[▾] 3 轮 ┤
     ├ 页面内容（步骤页 = 录制范围 chip 行 + 左列表 / 右共用编辑区）                       ┤
     └ 状态行 36px：模式 / 步骤 / 轮次 / 消息 / 事件数 / 热键                              ┘
 
@@ -429,7 +429,7 @@ class TabBar(QWidget):
 
 
 # ---------------------------------------------------------------------------
-# 传输条（任何页面常驻：录制 / 回放 / 暂停 / 停止 + 状态灯 + 回放设置）
+# 传输条（任何页面常驻：录制 / 回放 / 暂停 / 停止 + 状态灯 + 循环设置）
 # ---------------------------------------------------------------------------
 class StateLamp(QWidget):
     """状态灯（10px）：录制中 = 红点呼吸（全场唯一常驻动画）；录制暂停 = 红点常亮；
@@ -531,7 +531,7 @@ def format_elapsed(ms: int) -> str:
 
 
 class TransportBar(QWidget):
-    """传输条：录制 / 回放 / 暂停 / 停止 + 状态灯 + 摘要 + 「回放设置 ▾」弹出面板。
+    """传输条：录制 / 回放 / 暂停 / 停止 + 状态灯 + 摘要 + 右侧循环设置。
 
     按钮对象由本组件创建并暴露（``btn_start_record`` 等），MainWindow 把别名挂到
     ``self.btn_*`` 上，既有的信号接线与可用性刷新一行不用改。
@@ -598,42 +598,19 @@ class TransportBar(QWidget):
         self.status_label.setMinimumWidth(80)
         layout.addWidget(self.status_label, 1)
 
-        # 「回放设置 ▾」：弹出面板里放回放模式 / 循环 / 轮数（控件由脚本库页提供）
-        self.btn_play_settings = QPushButton("回放设置 ▾", self)
-        self.btn_play_settings.setObjectName("TransportSecondary")
-        self.btn_play_settings.setCursor(Qt.PointingHandCursor)
-        self.btn_play_settings.setToolTip("回放模式（原速 / 单步）、循环方式与轮数")
-        self.btn_play_settings.setFixedHeight(30)
-        layout.addWidget(self.btn_play_settings)
-        self.play_settings_panel = QFrame(self, Qt.Popup)
-        self.play_settings_panel.setObjectName("MorePanel")
-        self.play_settings_panel.setAttribute(Qt.WA_StyledBackground, True)
-        panel_layout = QVBoxLayout(self.play_settings_panel)
-        panel_layout.setContentsMargins(12, 10, 12, 12)
-        panel_layout.setSpacing(8)
-        self._settings_slot = QVBoxLayout()
+        # 循环设置直接内联在传输条右侧（2026-12-28 起没有「回放设置 ▾」弹层，
+        # 回放模式也没有下拉了：模式一/二只由热键切换，状态栏文字体现当前模式）
+        self._settings_slot = QHBoxLayout()
         self._settings_slot.setContentsMargins(0, 0, 0, 0)
-        self._settings_slot.setSpacing(8)
-        panel_layout.addLayout(self._settings_slot)
-        self.btn_play_settings.clicked.connect(self.toggle_play_settings)
+        self._settings_slot.setSpacing(6)
+        layout.addLayout(self._settings_slot)
 
     # ------------------------------------------------------------------
-    # 回放设置弹出面板
+    # 右侧循环设置（控件由脚本库页创建，所有权不变）
     # ------------------------------------------------------------------
-    def attach_play_settings(self, *widgets: QWidget) -> None:
-        """把回放模式 / 循环 / 轮数控件装进「回放设置」面板（控件所有权不变）。"""
-        for widget in widgets:
-            self._settings_slot.addWidget(widget)
-
-    def toggle_play_settings(self) -> None:
-        panel = self.play_settings_panel
-        if panel.isVisible():
-            panel.hide()
-            return
-        panel.adjustSize()
-        pos = self.mapToGlobal(self.btn_play_settings.geometry().bottomRight())
-        panel.move(max(0, pos.x() - panel.width()), pos.y() + 6)
-        panel.show()
+    def attach_play_settings(self, widget: QWidget) -> None:
+        """把循环设置控件直接放进传输条右侧。"""
+        self._settings_slot.addWidget(widget)
 
     # ------------------------------------------------------------------
     # 状态与摘要

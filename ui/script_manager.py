@@ -16,8 +16,8 @@
 * 读不出来的脚本在名称后标红字「文件损坏」，不可加载，只留 ``🗑``。
 
 回放控制（录制 / 回放 / 暂停 / 停止）在窗口级传输条上，不在本页；
-回放模式 / 循环 / 轮数控件仍由本页创建（:attr:`play_settings`），由主窗口装进传输条的
-「回放设置 ▾」弹出面板。
+循环 / 轮数控件也由本页创建（:attr:`play_settings`），但由主窗口直接内联进传输条右侧
+（2026-12-28 起「回放设置 ▾」弹出面板与回放模式下拉已删除，模式只用热键切换）。
 
 本组件只负责界面与交互，真正的文件操作通过信号交给主窗口执行
 （主窗口掌握配置、脏标记与「当前脚本」状态）。
@@ -147,8 +147,7 @@ class ScriptManagerPage(QWidget):
     """「脚本库」页面：单卡列表 + 行内悬停操作。
 
     本组件只负责界面与交互，真正的文件操作通过信号交给主窗口执行；
-    回放模式 / 循环 / 轮数控件由本页创建（:attr:`play_settings`），
-    但显示在传输条的「回放设置 ▾」弹出面板里。
+    循环 / 轮数控件由本页创建（:attr:`play_settings`），主窗口把它直接放进传输条右侧。
     """
 
     create_requested = Signal()
@@ -180,6 +179,8 @@ class ScriptManagerPage(QWidget):
         self._editable = True
         self._playing = False   # 主窗口按回放状态回写（保留 API，本页不再放回放按钮）
         self._has_content = False
+        # 当前是否模式二（单步）：循环设置整组置灰并说明（6.8）
+        self._step_mode = False
 
         outer = QVBoxLayout(self)
         outer.setContentsMargins(styles.CONTENT_MARGIN, 12, styles.CONTENT_MARGIN,
@@ -264,7 +265,7 @@ class ScriptManagerPage(QWidget):
         card_layout.addWidget(self.table, 1)
         outer.addWidget(card, 1)
 
-        # ---------------- 「回放设置」面板内容（显示在传输条的弹出面板里） ----------------
+        # ---------------- 循环设置控件（内联在传输条右侧，见下方 _build_play_settings） ----------------
         self._build_play_settings()
 
         # 重命名 / 删除改由行内悬停操作触发；这两枚按钮不显示，
@@ -286,81 +287,55 @@ class ScriptManagerPage(QWidget):
         self._update_actions()
 
     # ==================================================================
-    # 「回放设置」面板内容
+    # 传输条上的循环设置（2026-12-28 起内联，不再有弹出面板）
     # ==================================================================
     def _build_play_settings(self) -> None:
-        """回放模式 / 循环 / 轮数控件（由 MainWindow 装进传输条的弹出面板）。
+        """循环方式 + 轮数（由 MainWindow 直接装进传输条右侧）。
 
-        控件仍由本页创建，主窗口通过 ``self.mode_combo = page_library.mode_combo``
-        引用它，信号连接与配置读写一行不改。
+        2026-12-28 用户要求：删掉「回放设置 ▾」与回放模式下拉，GUI 上只留循环；
+        轮数输入框只在「固定轮数」时才出现。回放模式的入口只剩热键
+        （F6 / F7 走模式一，PageDown / PageUp 走模式二），当前模式由状态栏文字体现。
         """
-        from core.player import MODE_STEP, MODE_TIMED
-
         self.play_settings = QWidget(self)
         self.play_settings.setObjectName("PlaySettings")
-        panel = QVBoxLayout(self.play_settings)
-        panel.setContentsMargins(0, 0, 0, 0)
-        panel.setSpacing(8)
+        row = QHBoxLayout(self.play_settings)
+        row.setContentsMargins(0, 0, 0, 0)
+        row.setSpacing(6)
 
-        def caption(text: str) -> QLabel:
-            label = QLabel(text, self.play_settings)
-            label.setObjectName("Muted")
-            label.setFixedWidth(56)
-            return label
+        caption = QLabel("循环", self.play_settings)
+        caption.setObjectName("Muted")
+        row.addWidget(caption)
 
-        line1 = QHBoxLayout()
-        line1.setSpacing(8)
-        line1.addWidget(caption("回放模式"))
-        self.mode_combo = QComboBox(self.play_settings)
-        self.mode_combo.addItem("模式一 · 原速回放", MODE_TIMED)
-        self.mode_combo.addItem("模式二 · 单步热键", MODE_STEP)
-        self.mode_combo.setToolTip(
-            "模式一按录制时间间隔回放；模式二用 PageUp/PageDown 单步执行")
-        line1.addWidget(self.mode_combo, 1)
-        panel.addLayout(line1)
-
-        line2 = QHBoxLayout()
-        line2.setSpacing(8)
-        line2.addWidget(caption("循环"))
         self.loop_combo = QComboBox(self.play_settings)
         self.loop_combo.addItem("不循环", "none")
         self.loop_combo.addItem("固定轮数", "fixed")
         self.loop_combo.addItem("无限循环", "infinite")
-        self.loop_combo.setToolTip(
-            "循环回放只作用于模式一（原速回放）。\n"
-            "模式二由你手动按热键触发，不参与自动循环。"
-        )
+        self.loop_combo.setFixedHeight(30)
+        self.loop_combo.setMinimumWidth(96)
         self.loop_combo.currentIndexChanged.connect(self._on_loop_changed)
-        line2.addWidget(self.loop_combo, 1)
+        row.addWidget(self.loop_combo)
 
-        # 自绘数字框（QSpinBox 在高 DPI 下后缀会被按钮侧挡，见 spin_box.py）
-        self.spin_rounds = NumberField(1, 9999, 1, self.play_settings)
-        self.spin_rounds.setFixedWidth(86)
+        # 轮数只在「固定轮数」时出现；容器一起显隐，免得留一个空槽
+        self.rounds_box = QWidget(self.play_settings)
+        rounds_row = QHBoxLayout(self.rounds_box)
+        rounds_row.setContentsMargins(0, 0, 0, 0)
+        rounds_row.setSpacing(4)
+        self.spin_rounds = NumberField(1, 9999, 1, self.rounds_box)
+        self.spin_rounds.setFixedWidth(78)
+        self.spin_rounds.setFixedHeight(30)
         self.spin_rounds.setToolTip("固定轮数模式下要执行的轮数")
         self.spin_rounds.valueChanged.connect(self._on_loop_changed)
-        line2.addWidget(self.spin_rounds)
-
-        rounds_label = QLabel("轮", self.play_settings)
+        rounds_row.addWidget(self.spin_rounds)
+        rounds_label = QLabel("轮", self.rounds_box)
         rounds_label.setObjectName("Muted")
-        line2.addWidget(rounds_label)
+        rounds_row.addWidget(rounds_label)
+        row.addWidget(self.rounds_box)
 
         self.round_label = QLabel("", self.play_settings)
         self.round_label.setObjectName("Badge")
         self.round_label.setVisible(False)
-        line2.addWidget(self.round_label)
-        line2.addStretch(1)
-        panel.addLayout(line2)
+        row.addWidget(self.round_label)
 
-        self.loop_hint = QLabel("", self.play_settings)
-        self.loop_hint.setObjectName("Hint")
-        self.loop_hint.setWordWrap(True)
-        panel.addWidget(self.loop_hint)
-
-        self.mode_hint = QLabel("", self.play_settings)
-        self.mode_hint.setObjectName("Muted")
-        panel.addWidget(self.mode_hint)
-
-        self.play_settings.setFixedWidth(360)
         self._update_loop_hint()
 
     def _on_loop_changed(self, _index: int = 0) -> None:
@@ -369,19 +344,38 @@ class ScriptManagerPage(QWidget):
 
     def _update_loop_hint(self) -> None:
         mode = self.loop_mode()
-        self.spin_rounds.setEnabled(mode == "fixed")
-        if mode == "none":
-            self.loop_hint.setText("回放一遍后自动停止。")
+        step_mode = bool(getattr(self, "_step_mode", False))
+        # 模式二由热键逐条触发，循环用不上：下拉置灰，原因写进 tooltip（6.8）
+        self.loop_combo.setEnabled(not step_mode)
+        # 轮数框只在「固定轮数 + 模式一」时可用；其余情况连容器一起隐藏，
+        # 但保留 disabled 语义，免得外部按 isEnabled() 判断时读出误导值。
+        self.spin_rounds.setEnabled(not step_mode and mode == "fixed")
+        # 只在「固定轮数」时出现轮数输入框（用户 2026-12-28 明确要求）
+        self.rounds_box.setVisible(mode == "fixed")
+        if step_mode:
+            tip = ("循环只作用于模式一（原速回放）；"
+                   "模式二由你按 PageUp / PageDown 逐条执行，不参与循环。")
+        elif mode == "none":
+            tip = "回放一遍后自动停止。"
         elif mode == "fixed":
-            self.loop_hint.setText(
-                f"回放 {self.spin_rounds.value()} 轮后自动停止；"
-                "过程中仍可用 F7 暂停 / F8 停止。"
-            )
+            tip = (f"回放 {self.spin_rounds.value()} 轮后自动停止；"
+                   "过程中仍可用 F7 暂停 / F8 停止。")
         else:
-            self.loop_hint.setText(
-                "一直循环下去，直到按 F8（或点「停止回放」）；"
-                "过程中仍可用 F7 暂停 / F8 停止。"
-            )
+            tip = ("一直循环下去，直到按 F8（或点「停止回放」）；"
+                   "过程中仍可用 F7 暂停 / F8 停止。")
+        self.loop_combo.setToolTip(tip)
+
+    def set_step_mode(self, step_mode: bool) -> None:
+        """切到模式二时把循环下拉置灰并说明；切回模式一恢复（6.8）。
+
+        这里只改「可用性」，不动用户的循环设置——切回去仍然是原来那个值。
+        """
+        step_mode = bool(step_mode)
+        if step_mode == bool(getattr(self, "_step_mode", False)):
+            self._update_loop_hint()
+            return
+        self._step_mode = step_mode
+        self._update_loop_hint()
 
     def loop_mode(self) -> str:
         data = self.loop_combo.currentData()
@@ -406,12 +400,8 @@ class ScriptManagerPage(QWidget):
     # 状态更新（由主窗口驱动）
     # ==================================================================
     def set_playing(self, playing: bool, paused: bool = False) -> None:
-        """回放状态变化（保留的公开 API）：本页已不放回放按钮，只在面板里写一句状态。"""
+        """回放状态变化（保留的公开 API）：本页只记状态，界面状态由传输条显示。"""
         self._playing = bool(playing)
-        if playing:
-            self.mode_hint.setText("回放已暂停…" if paused else "回放中…")
-        else:
-            self.mode_hint.setText("")
 
     def set_round(self, text: str) -> None:
         """显示当前轮次，例如 ``第 2 / 5 轮``。"""

@@ -2813,15 +2813,16 @@ class TestLoopPlayback:
         assert not player.is_replaying
         assert player.loop_rounds_done == 2
 
-    def test_from_middle_disables_loop(self):
-        """从中间开始回放时不做循环（时间轴起点不对会重现错位）。"""
+    def test_from_middle_disables_loop_for_this_run_only(self):
+        """从中间开始回放时这一次不循环；用户的循环设置必须保留（6.7，2026-12-28）。"""
         player = MacroPlayer()
         player.set_controllers(mouse_ctl=SpyController(),
                                keyboard_ctl=SpyController("kbd"))
         player.load(self._events(), "loop")
         player.set_loop("fixed", 3)
         assert player.start_timed(from_index=1)
-        assert player.loop_mode == "none"
+        assert player.active_loop_mode == "none"
+        assert player.loop_mode == "fixed"
         deadline = time.monotonic() + 5
         while player.is_replaying and time.monotonic() < deadline:
             time.sleep(0.005)
@@ -2873,6 +2874,139 @@ class TestLoopConfig:
         player = MacroPlayer()
         player.set_loop(cfg.loop_mode, cfg.loop_count)
         assert player.loop_mode == "infinite"
+
+
+class TestMidStartLoopPreserved:
+    """6.7（2026-12-28）：从中间位置起播只降级「本次生效」的循环模式。
+
+    从中间起播时循环会错位，所以这一次不循环是对的；但以前直接把
+    ``_loop_mode`` 改成 none，等于把用户的循环设置永久清掉 —— 下次从头
+    回放也不循环了，得回界面重设一遍。现在用户设置一个字都不动。
+    """
+
+    @staticmethod
+    def _events():
+        return [ep.make_move_event(0, 10, 10),
+                ep.make_move_event(60, 20, 20),
+                ep.make_move_event(120, 30, 30)]
+
+    @staticmethod
+    def _wait(player, timeout: float = 5.0) -> None:
+        deadline = time.monotonic() + timeout
+        while player.is_replaying and time.monotonic() < deadline:
+            time.sleep(0.005)
+        assert not player.is_replaying, "回放未在超时前结束"
+
+    def _player(self):
+        player = MacroPlayer()
+        mouse = SpyController()
+        player.set_controllers(mouse_ctl=mouse, keyboard_ctl=SpyController("kbd"))
+        player.load(self._events(), "mid-start")
+        return player, mouse
+
+    def test_mid_start_keeps_user_loop_setting(self):
+        from core.player import LOOP_FIXED, LOOP_NONE
+
+        player, mouse = self._player()
+        player.set_loop("fixed", 3)
+        assert player.start_timed(from_index=1)
+        # 本次不循环：生效模式降级，轮次文案不显示
+        assert player.active_loop_mode == LOOP_NONE
+        assert player.loop_progress_text() == ""
+        # 用户设置必须原样留着
+        assert player.loop_mode == LOOP_FIXED
+        assert player.loop_count == 3
+        self._wait(player)
+        assert mouse.moves() == [(20, 20), (30, 30)]      # 只跑了一遍
+
+        # 下一次从头回放，仍然按用户的循环设置跑满 3 轮
+        assert player.start_timed()
+        assert player.active_loop_mode == LOOP_FIXED
+        self._wait(player)
+        assert len(mouse.moves()) == 2 + 9
+
+    def test_mid_start_from_zero_still_loops(self):
+        """从 0 起播不受影响（回归：别把「降级」写成了无条件降级）。"""
+        from core.player import LOOP_FIXED
+
+        player, mouse = self._player()
+        player.set_loop("fixed", 2)
+        assert player.start_timed(from_index=0)
+        assert player.active_loop_mode == LOOP_FIXED
+        self._wait(player)
+        assert len(mouse.moves()) == 6
+
+    def test_set_loop_during_replay_applies_immediately(self):
+        """回放中改循环设置：当场生效（以前只改 _loop_mode，本次跑的还是旧值）。"""
+        from core.player import LOOP_INFINITE, LOOP_NONE
+
+        player, _mouse = self._player()
+        player.set_loop("infinite")
+        assert player.start_timed()
+        assert player.active_loop_mode == LOOP_INFINITE
+        player.set_loop("none")
+        assert player.active_loop_mode == LOOP_NONE
+        self._wait(player)
+        assert player.loop_rounds_done == 1
+        # 回放结束后两者一致，display 也回到用户设置
+        assert player.loop_mode == LOOP_NONE
+        assert player.loop_progress_text() == ""
+
+
+class TestMergeThresholds:
+    """6.10（2026-12-28）：双击判定窗口与连击坐标容差可配置，且真的影响合并结果。"""
+
+    @staticmethod
+    def _clicks(press_gap_ms: int, dx: int = 0) -> list[dict]:
+        return [ep.make_click_event(0, "press", "left", 100, 100),
+                ep.make_click_event(40, "release", "left", 100, 100),
+                ep.make_click_event(press_gap_ms, "press", "left", 100 + dx, 100),
+                ep.make_click_event(press_gap_ms + 40, "release",
+                                    "left", 100 + dx, 100)]
+
+    def test_default_window_splits_slow_double_click(self):
+        steps = ep.build_steps(self._clicks(600), ep.MergeOptions())
+        assert [s.kind for s in steps] == ["click", "click"]
+
+    def test_custom_window_merges_slow_double_click(self):
+        opts = ep.MergeOptions(multi_click_gap_ms=900)
+        steps = ep.build_steps(self._clicks(600), opts)
+        assert [s.kind for s in steps] == ["multi"]
+        assert steps[0].click_count == 2
+
+    def test_custom_tolerance_merges_shaky_click(self):
+        loose = ep.build_steps(self._clicks(200, dx=20),
+                               ep.MergeOptions(click_tolerance_px=30))
+        assert [s.kind for s in loose] == ["multi"]
+        strict = ep.build_steps(self._clicks(200, dx=20), ep.MergeOptions())
+        assert [s.kind for s in strict] == ["click", "click"]
+
+    def test_config_defaults_and_clamp(self, tmp_path: Path):
+        cfg = Config(tmp_path / "c.json")
+        assert cfg.merge_gap_ms == 500
+        assert cfg.merge_tolerance_px == 5
+        cfg.set_merge(multi_click_gap_ms=99999, click_tolerance_px=-3)
+        assert cfg.merge_gap_ms == 2000
+        assert cfg.merge_tolerance_px == 0
+
+    def test_config_roundtrip_and_options(self, tmp_path: Path):
+        path = tmp_path / "c.json"
+        cfg = Config(path)
+        cfg.set_merge(multi_click_gap_ms=800, click_tolerance_px=12)
+        cfg.save()
+        reloaded = Config(path)
+        opts = reloaded.merge_options()
+        assert opts.multi_click_gap_ms == 800
+        assert opts.click_tolerance_px == 12
+
+    def test_bad_config_values_sanitized(self, tmp_path: Path):
+        path = tmp_path / "c.json"
+        path.write_text(json.dumps(
+            {"merge": {"multi_click_gap_ms": "abc", "click_tolerance_px": 999}}),
+            encoding="utf-8")
+        cfg = Config(path)
+        assert cfg.merge_gap_ms == 500
+        assert cfg.merge_tolerance_px == 50
 
 
 # ---------------------------------------------------------------------------
@@ -4721,3 +4855,122 @@ class TestTimelineEditingCore:
         row = next(i for i, s in enumerate(steps) if s.kind == "click")
         with pytest.raises(ep.StepEditError):
             ep.split_step_at(steps, row, steps[row].t_start + 1)
+
+
+# ===========================================================================
+# 清除空时间（2026-12-29）：只压超阈值空档，其余一格不动
+# ===========================================================================
+class TestTrimIdleGaps:
+    """阈值判定 / 保留间隔 / 未选区不动 / 步内节奏不动 / 报错文案。"""
+
+    THRESHOLD = 3000
+    KEEP = 520
+
+    @staticmethod
+    def _events():
+        """五步：步间空档分别是 300 / 5000 / 4000 / 250 毫秒。"""
+        import core.event_parser as ep
+        return [
+            ep.make_click_event(0, "press", "left", 10, 10),
+            ep.make_click_event(40, "release", "left", 10, 10),
+            ep.make_click_event(340, "press", "left", 20, 20),
+            ep.make_click_event(380, "release", "left", 20, 20),
+            ep.make_click_event(5380, "press", "left", 30, 30),
+            ep.make_click_event(5420, "release", "left", 30, 30),
+            ep.make_key_event(9420, "press", "vk:65", 65),
+            ep.make_key_event(9460, "release", "vk:65", 65),
+            ep.make_click_event(9710, "press", "left", 40, 40),
+            ep.make_click_event(9750, "release", "left", 40, 40),
+        ]
+
+    def _steps(self):
+        import core.event_parser as ep
+        return ep.build_steps(self._events())
+
+    def test_idle_gap_info_counts_only_over_threshold(self):
+        import core.event_parser as ep
+        steps = self._steps()
+        info = ep.idle_gap_info(steps, [1, 2, 3, 4], self.THRESHOLD)
+        assert info == [(2, 5000), (3, 4000)]
+
+    def test_trim_only_touches_over_threshold_gaps(self):
+        import core.event_parser as ep
+        steps = self._steps()
+        out, trimmed = ep.trim_idle_gaps(steps, [1, 2, 3, 4],
+                                         self.THRESHOLD, self.KEEP)
+        new_steps = ep.build_steps(out)
+        gaps = ep.step_gaps(new_steps)
+        assert trimmed == [(2, 5000), (3, 4000)]
+        assert gaps[2] == self.KEEP
+        assert gaps[3] == self.KEEP
+        assert gaps[1] == 300
+        assert gaps[4] == 250
+        assert len(new_steps) == len(steps)
+
+    def test_trim_keeps_internal_timing_and_durations(self):
+        import core.event_parser as ep
+        steps = self._steps()
+        out, _trimmed = ep.trim_idle_gaps(steps, [1, 2, 3, 4],
+                                          self.THRESHOLD, self.KEEP)
+        new_steps = ep.build_steps(out)
+        for old, new in zip(steps, new_steps):
+            assert new.t_end - new.t_start == old.t_end - old.t_start
+            assert [int(e["t"]) - new.t_start for e in new.events] == \
+                   [int(e["t"]) - old.t_start for e in old.events]
+
+    def test_unselected_region_untouched(self):
+        import core.event_parser as ep
+        steps = self._steps()
+        out, trimmed = ep.trim_idle_gaps(steps, [2], self.THRESHOLD, self.KEEP)
+        gaps = ep.step_gaps(ep.build_steps(out))
+        assert trimmed == [(2, 5000)]
+        assert gaps[3] == 4000
+        assert gaps[2] == self.KEEP
+
+    def test_trim_first_row_includes_leading_gap(self):
+        import core.event_parser as ep
+        events = [
+            ep.make_click_event(6000, "press", "left", 10, 10),
+            ep.make_click_event(6040, "release", "left", 10, 10),
+        ]
+        steps = ep.build_steps(events)
+        assert ep.idle_gap_info(steps, [0], self.THRESHOLD) == [(0, 6000)]
+        out, trimmed = ep.trim_idle_gaps(steps, [0], self.THRESHOLD, self.KEEP)
+        assert trimmed == [(0, 6000)]
+        assert ep.step_gaps(ep.build_steps(out))[0] == self.KEEP
+
+    def test_boundary_exactly_at_threshold_is_trimmed(self):
+        import core.event_parser as ep
+        steps = self._steps()
+        out, trimmed = ep.trim_idle_gaps(steps, [3], 4000, self.KEEP)
+        assert trimmed == [(3, 4000)]
+        assert ep.step_gaps(ep.build_steps(out))[3] == self.KEEP
+
+    def test_no_idle_gap_raises_with_seconds_in_message(self):
+        import pytest
+        import core.event_parser as ep
+        steps = self._steps()
+        with pytest.raises(ep.StepEditError, match="3 秒"):
+            ep.trim_idle_gaps(steps, [1], self.THRESHOLD, self.KEEP)
+        with pytest.raises(ep.StepEditError, match="请先勾选"):
+            ep.trim_idle_gaps(steps, [], self.THRESHOLD, self.KEEP)
+
+    def test_trim_does_not_lengthen_short_gap(self):
+        import pytest
+        import core.event_parser as ep
+        steps = self._steps()
+        with pytest.raises(ep.StepEditError):
+            ep.trim_idle_gaps(steps, [1], 100, self.KEEP)
+        out, trimmed = ep.trim_idle_gaps(steps, [1], 100, 200)
+        assert trimmed == [(1, 300)]
+        assert ep.step_gaps(ep.build_steps(out))[1] == 200
+
+    def test_trimmed_events_monotonic_and_replayable(self):
+        """清除后时间戳单调不减；5000 段省 4480ms、4000 段省 3480ms。"""
+        import core.event_parser as ep
+        steps = self._steps()
+        out, _trimmed = ep.trim_idle_gaps(steps, [1, 2, 3, 4],
+                                           self.THRESHOLD, self.KEEP)
+        times = [int(e["t"]) for e in out]
+        assert times == sorted(times)
+        assert ep.events_duration_ms(out) == 9750 - 4480 - 3480

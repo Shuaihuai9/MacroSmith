@@ -155,6 +155,10 @@ class MacroPlayer:
         self._loop_mode = LOOP_NONE
         self._loop_count = 1                     # 固定轮数时的目标轮数
         self._loop_round = 0                     # 当前/最近一轮的轮次（1 起）
+        #: 本次回放**真正生效**的循环模式。从中间位置起播时会降级为 ``none``
+        #: （时间轴起点不对，循环会错位），但绝不改 ``_loop_mode`` ——
+        #: 那一个是用户的偏好设置，下次从头回放还要按它来（2026-12-28 修 6.7）
+        self._active_loop_mode = LOOP_NONE
 
         # 模式二状态
         self._step_index = 0                     # 已完成/已执行的步骤数（0 = 未开始）
@@ -273,8 +277,18 @@ class MacroPlayer:
     # ------------------------------------------------------------------
     @property
     def loop_mode(self) -> str:
-        """循环模式：``none`` / ``fixed`` / ``infinite``。"""
+        """用户设置的循环模式：``none`` / ``fixed`` / ``infinite``。"""
         return self._loop_mode
+
+    @property
+    def active_loop_mode(self) -> str:
+        """本次回放真正生效的循环模式。
+
+        与 :attr:`loop_mode` 的区别只有一个：从中间位置起播时本次不循环，
+        此时 ``active_loop_mode`` 为 ``none``，而 ``loop_mode`` 保持用户设置。
+        回放结束后两者一致（都读用户设置）。
+        """
+        return self._active_loop_mode if self._replaying else self._loop_mode
 
     @property
     def loop_count(self) -> int:
@@ -289,9 +303,10 @@ class MacroPlayer:
     @property
     def loop_rounds_total(self) -> int:
         """总轮数：固定轮数返回目标值，无限循环返回 0（表示未知）。"""
-        if self._loop_mode == LOOP_FIXED:
+        mode = self.active_loop_mode
+        if mode == LOOP_FIXED:
             return self._loop_count
-        if self._loop_mode == LOOP_INFINITE:
+        if mode == LOOP_INFINITE:
             return 0
         return 1
 
@@ -304,18 +319,25 @@ class MacroPlayer:
         return max(0, self._loop_round)
 
     def set_loop(self, mode: Any = None, count: Any = None) -> None:
-        """设置循环模式与轮数（回放中也能改，下一轮生效）。"""
+        """设置循环模式与轮数（回放中也能改，下一轮生效）。
+
+        回放中修改时同时刷新「本次生效」的模式——从中间起播被临时降级成
+        ``none`` 的那一次，用户若在回放中途主动改成循环，应当立刻按新设置走。
+        """
         if mode is not None:
             self._loop_mode = normalize_loop_mode(mode)
+            if self._replaying:
+                self._active_loop_mode = self._loop_mode
         if count is not None:
             self._loop_count = normalize_loop_count(count)
 
     def loop_progress_text(self) -> str:
         """状态栏用的轮数文案，例如 ``第 2 / 5 轮`` / ``无限循环 · 第 3 轮``。"""
-        if self._loop_mode == LOOP_NONE:
+        mode = self.active_loop_mode
+        if mode == LOOP_NONE:
             return ""
         current = max(1, self._loop_round)
-        if self._loop_mode == LOOP_FIXED:
+        if mode == LOOP_FIXED:
             return f"第 {current} / {self._loop_count} 轮"
         return f"无限循环 · 第 {current} 轮"
 
@@ -440,15 +462,18 @@ class MacroPlayer:
         self._wake.clear()
         # 每次开始回放都从第 1 轮算起
         self._loop_round = 0
+        # 本次生效的循环模式：先抄一份用户设置。回放中用户再改会由 set_loop 同步。
+        self._active_loop_mode = self._loop_mode
 
         # 关键：从当前位置之前的事件里“恢复按键状态”，
         # 这样从中间开始回放时，之前按下的修饰键仍然是按下的。
-        # 从中间开始时不做循环（时间轴起点不对，循环会重现错位）。
+        # 从中间开始时本次不循环（时间轴起点不对，循环会重现错位），
+        # 但只降级「本次生效」的模式，用户的循环设置必须留着（2026-12-28 修 6.7）。
         if self._position > 0:
             self._restore_state(self._position)
-            if self._loop_mode != LOOP_NONE:
-                log.info("从中间位置开始回放，本次不再循环")
-                self._loop_mode = LOOP_NONE
+            if self._active_loop_mode != LOOP_NONE:
+                log.info("从中间位置开始回放，本次不再循环（用户设置保留）")
+                self._active_loop_mode = LOOP_NONE
 
         self._thread = threading.Thread(
             target=self._timed_loop, name="MacroSmith-TimedPlayback", daemon=True
@@ -611,10 +636,11 @@ class MacroPlayer:
             self._notify_finished("stopped")
 
     def _should_loop_again(self) -> bool:
-        """当前轮跑完后是否还要再来一轮。"""
-        if self._loop_mode == LOOP_NONE:
+        """当前轮跑完后是否还要再来一轮（只看本次生效的模式）。"""
+        mode = self._active_loop_mode
+        if mode == LOOP_NONE:
             return False
-        if self._loop_mode == LOOP_INFINITE:
+        if mode == LOOP_INFINITE:
             return not self._stop_requested
         # 固定轮数
         return (self._loop_round < max(1, self._loop_count)

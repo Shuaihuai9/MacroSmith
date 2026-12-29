@@ -30,6 +30,7 @@ from PySide6.QtWidgets import QApplication  # noqa: E402
 from core import event_parser as ep  # noqa: E402
 from core.config import Config  # noqa: E402
 from core import key_map as km  # noqa: E402
+from core.player import MODE_STEP, MODE_TIMED  # noqa: E402
 from ui import styles  # noqa: E402
 from ui.main_window import (PAGE_RECORD, PAGE_SCRIPTS,  # noqa: E402
                             PAGE_KEYMAP, PAGE_QUICK, PAGE_SETTINGS, MainWindow)
@@ -149,7 +150,7 @@ def main() -> int:
 
     def shot_record() -> None:
         window._show_page(PAGE_RECORD)
-        window.mode_combo.setCurrentIndex(0)
+        window.set_play_mode(MODE_TIMED, persist=False)
         window.refresh_script_library()
         window.event_list.set_checked([1, 2, 3])
         window._set_message("模式一：按 F6 开始原速回放，F7 暂停/继续，F8 停止。已勾选 3 个步骤。")
@@ -158,7 +159,7 @@ def main() -> int:
         window.player.step_reset()
         for _ in range(3):
             window.player.step_next()
-        window.mode_combo.setCurrentIndex(1)
+        window.set_play_mode(MODE_STEP, persist=False)
         window.event_list.set_checked([])
         window._refresh_step_view()
         window._set_message("模式二：PageDown 下一步，PageUp 上一步，当前执行到步骤 3。")

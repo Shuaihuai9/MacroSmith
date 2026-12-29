@@ -197,7 +197,12 @@ class MainWindow(WindowShell):
             log.debug("设置窗口图标失败", exc_info=True)
 
         self._pending_records: list[dict[str, Any]] = []   # 录制事件缓冲
-        self._pending_highlights: list[int] = []           # 待高亮行号缓冲
+        # 当前回放模式（timed / step）。2026-12-28 起界面没有模式下拉，
+        # 它只由热键（F6/F7 → 模式一，PageDown/PageUp → 模式二）与配置默认值改变。
+        self._play_mode = MODE_TIMED
+        # 待高亮的原始事件下标（-1 = 没有）。只保留「最近一条」：
+        # 界面每次只画最后一条，以前存 list 会在无限循环回放时随轮数线性增长（6.6）
+        self._pending_highlight: int = -1
         # 续录状态：_append_mode 为真时，停止录制只清洗本次新增的事件，
         # 再把它们接在 _script_events[:_append_base] 后面（原有步骤不动）
         self._append_mode = False
@@ -284,7 +289,7 @@ class MainWindow(WindowShell):
 
         顶栏 = 宏匠 wordmark + 脚本 chip + 未保存徽标 + 5 个文字 Tab
         （步骤 / 脚本库 / 按键映射 / 快捷输入 / 设置）+ 主题 / 「···」；
-        传输条在任何页面常驻：录制 / 回放 / 暂停 / 停止 + 状态灯 + 回放设置；
+        传输条在任何页面常驻：录制 / 回放 / 暂停 / 停止 + 状态灯 + 循环设置（无模式下拉）；
         关于页不占 Tab，从「···」进入。
         """
         self.setWindowTitle(WINDOW_TITLE)
@@ -322,16 +327,11 @@ class MainWindow(WindowShell):
             self.pages.addWidget(page)
         self.pages.setCurrentIndex(PAGE_SCRIPTS)
         self.tab_bar.set_active("library")     # 默认页「脚本库」Tab 高亮
-        # 这里把主窗口的属性名指向同一个实例——全程序 20+ 处引用
-        # （_on_mode_changed / _set_state / _apply_options_from_config 等）
-        # 都不需要改。
-        self.mode_combo = self.page_library.mode_combo
 
         # 步骤编辑器就在「步骤」页里：左侧步骤列表 + 右侧共用编辑区（方案三）
         # 顶栏脚本 chip：复用既有 script_name_edit 下拉框对象（接线不改）
         self.top_bar.add_script_widgets(self.script_name_edit, self.btn_new_script)
-        # 「回放设置 ▾」：回放模式 / 循环 / 轮数控件由脚本库页创建，
-        # 装进传输条的弹出面板（对象不变，主窗口的接线与配置读写一行不改）
+        # 循环 / 轮数直接内联在传输条右侧（2026-12-28 起没有「回放设置 ▾」弹层）
         self.transport.attach_play_settings(self.page_library.play_settings)
 
         # 「···」更多面板（Qt.Popup）：续录 / 重置指针 / 另存为 / 打开文件夹 /
@@ -646,8 +646,6 @@ class MainWindow(WindowShell):
                     self.btn_duration, self.btn_clear, self.btn_about):
             btn.clicked.connect(self.more_panel.hide)
 
-        self.mode_combo.currentIndexChanged.connect(self._on_mode_changed)
-
         # 步骤工作台：左列表 + 右侧共用编辑区
         self.event_list.row_activated.connect(self._on_row_activated)
         self.event_list.edit_requested.connect(self._on_edit_action)
@@ -691,6 +689,9 @@ class MainWindow(WindowShell):
         self.page_settings.options_saved.connect(self._save_options)
         self.page_settings.exclusive_toggled.connect(self._on_exclusive_toggled)
         self.page_settings.merge_changed.connect(self._on_merge_changed)
+        self.page_settings.merge_thresholds_changed.connect(
+            self._on_merge_thresholds_changed)
+        self.page_settings.idle_gap_changed.connect(self._on_idle_gap_changed)
         self.page_settings.theme_changed.connect(self._on_theme_changed)
         # 快捷输入页：保存（含密码/通道/热键）与总开关（立即生效）
         self.page_quick.save_requested.connect(self._save_quick_page)
@@ -928,7 +929,7 @@ class MainWindow(WindowShell):
                 return
             if self.state in (State.REPLAYING, State.PAUSED):
                 self._toggle_pause()
-            elif self.mode_combo.currentData() == MODE_STEP:
+            elif self._play_mode == MODE_STEP:
                 # 模式二下按 F7：视为「切到模式一并开始回放」
                 self._ensure_mode(MODE_TIMED, "暂停/继续")
                 self.start_replay()
@@ -2026,7 +2027,7 @@ class MainWindow(WindowShell):
         if not self._prepare_scope_playback():
             return
 
-        if self.mode_combo.currentData() == MODE_STEP:
+        if self._play_mode == MODE_STEP:
             self._enter_step_mode()
             self._set_message(
                 f"模式二 · 单步热键执行：按 "
@@ -2066,8 +2067,8 @@ class MainWindow(WindowShell):
         self._refresh_status()
 
     def _loop_note(self) -> str:
-        """回放提示里的循环说明片段。"""
-        mode = self.player.loop_mode
+        """回放提示里的循环说明片段（按本次真正生效的模式写，见 core/player.py 6.7 修复）。"""
+        mode = self.player.active_loop_mode
         if mode == "fixed":
             return f"，循环 {self.player.loop_count} 轮"
         if mode == "infinite":
@@ -2090,7 +2091,7 @@ class MainWindow(WindowShell):
             return
         rounds = self.player.loop_rounds_done
         self.player.stop()
-        self._pending_highlights.clear()
+        self._pending_highlight = -1
         self._set_state(State.IDLE)
         self.event_list.highlight(-1)
         self._teardown_scope_playback()
@@ -2115,8 +2116,8 @@ class MainWindow(WindowShell):
         self._refresh_status()
 
     def _on_player_event(self, index: int, _event: dict[str, Any]) -> None:
-        """模式一每执行一条事件（回放线程）——入队等待批量高亮。"""
-        self._pending_highlights.append(index)
+        """模式一每执行一条事件（回放线程）——记下最近一条，等批量刷新。"""
+        self._pending_highlight = index
 
     def _on_player_finished(self, reason: str) -> None:
         """回放结束（回放线程 -> 主线程）。"""
@@ -2131,7 +2132,7 @@ class MainWindow(WindowShell):
                 self._set_message(f"循环回放完成，共执行 {rounds} 轮。")
             else:
                 self._set_message("回放完成。")
-        self._pending_highlights.clear()
+        self._pending_highlight = -1
         self._teardown_scope_playback()
         self._refresh_status()
 
@@ -2202,12 +2203,17 @@ class MainWindow(WindowShell):
     def reset_step_pointer(self) -> None:
         """把步骤指针复位到开头（不执行任何操作）。"""
         self.player.step_reset()
+        # 丢弃还没被 120ms 批量刷新消费的滞留高亮（单步执行也走
+        # on_event 回调置位 _pending_highlight）：不丢的话定时器会在
+        # 重置之后才用它把状态栏「步骤 0」倒写回旧值（既有竞态，
+        # 2026-12-29 由 test_page_up_steps_backward 的时序抖动暴露）。
+        self._pending_highlight = -1
         self._refresh_step_view()
         self.event_list.highlight(-1)
         self._set_message("步骤指针已重置到开头（步骤 0）。")
 
     def _enter_step_mode(self) -> None:
-        """切到模式二：同步下拉框与回放器的步骤数据。
+        """切到模式二：同步状态（界面无模式下拉，靠 ``set_play_mode``）与回放器的步骤数据。
 
         第九阶段策略：模式一原速回放与模式二单步执行**互斥**。
         若切入模式二时模式一仍在回放/暂停，先停止当前回放
@@ -2228,16 +2234,12 @@ class MainWindow(WindowShell):
             self.player.pause()
             aligned = self.player.align_step_index_to_position()
             self.player.stop(preserve_pointer=True)
-            self._pending_highlights.clear()
+            self._pending_highlight = -1
             self.event_list.highlight(-1)
 
-        if self.mode_combo.currentData() != MODE_STEP:
-            self._initializing = True
-            try:
-                self.mode_combo.setCurrentIndex(1)
-            finally:
-                self._initializing = False
-        self._sync_player_steps()
+        if self._play_mode != MODE_STEP:
+            self.set_play_mode(MODE_STEP, persist=False)
+            self._sync_player_steps()
 
         if aligned is not None:
             # _sync_player_steps 可能重载过步骤（重载会把指针清零），
@@ -2336,7 +2338,9 @@ class MainWindow(WindowShell):
                               "「全选此类型」）。")
             return
 
-        if action == "delete":
+        if action == "clear_gap":
+            self._clear_idle_gaps(selected)
+        elif action == "delete":
             self._apply_step_edit(lambda steps: ep.delete_steps(steps, selected),
                                   f"已删除 {len(selected)} 个步骤")
         elif action == "move_up":
@@ -2558,6 +2562,31 @@ class MainWindow(WindowShell):
         self._set_steps(events, new_steps, restored)
         direction = "上移" if delta < 0 else "下移"
         self._set_message(f"已把 {len(selected)} 个步骤{direction}一格，时间戳已自动重排。")
+
+    def _clear_idle_gaps(self, selected: list[int]) -> None:
+        """「清除空时间」：把勾选步骤前的超阈值空档压到保留间隔。
+
+        与「缩短时间」的全局按比例缩放不同：这里只压超过阈值的死等，
+        短空档、步骤内部节奏、未勾选区域一律原样保留（2026-12-29）。
+        """
+        threshold_ms = self.config.idle_gap_threshold_ms
+        keep_ms = self.config.idle_gap_keep_ms
+        before_ms = ep.events_duration_ms(self._script_events)
+        try:
+            events, trimmed = ep.trim_idle_gaps(
+                self._script_steps, selected, threshold_ms, keep_ms)
+        except ep.StepEditError as exc:
+            self._set_message(str(exc))
+            return
+        saved_ms = sum(gap - keep_ms for _i, gap in trimmed)
+        after_ms = ep.events_duration_ms(events)
+        self._set_steps(events, ep.build_steps(events, self.config.merge_options()),
+                        selected)
+        self._set_state(self.state)
+        self._set_message(
+            f"已清除 {len(trimmed)} 段空时间，压缩 {saved_ms / 1000:g} 秒；"
+            f"总时长 {before_ms / 1000:g} 秒 → {after_ms / 1000:g} 秒"
+            f"（未保存，重新载入脚本可还原）。")
 
     def _apply_step_edit(self, editor, success_message: str) -> None:
         """执行一次步骤编辑：改数据 → 重排时间戳 → 同步界面。"""
@@ -2986,7 +3015,7 @@ class MainWindow(WindowShell):
             self._set_message("当前没有已加载的脚本，无需释放。")
             return
 
-        self._pending_highlights.clear()
+        self._pending_highlight = -1
         self.player.clear()
         self.event_list.clear()
         self._script_events = []
@@ -3480,6 +3509,31 @@ class MainWindow(WindowShell):
         self.config.save()
         self.reapply_merge()
 
+    def _on_merge_thresholds_changed(self, gap_ms: int, tolerance_px: int) -> None:
+        """改「双击判定窗口 / 连击坐标容差」：写配置、夹到合法范围，再重算步骤列表。
+
+        这两项以前写死在 ``core/event_parser.py``（500ms / 5px），手慢的人
+        双击总被拆成两下；现在有界面入口，改完立即对当前列表生效（6.10）。
+        """
+        self.config.set_merge(multi_click_gap_ms=gap_ms,
+                              click_tolerance_px=tolerance_px)
+        self.config.save()
+        if self.state in (State.REPLAYING, State.PAUSED):
+            # reapply_merge 会给「回放中无法改变合并方式」的提示，不要用成功文案盖掉它
+            self.reapply_merge()
+            return
+        self.reapply_merge()
+        self._set_message(
+            f"合并阈值已更新：双击判定窗口 {self.config.merge_gap_ms} 毫秒、"
+            f"坐标容差 {self.config.merge_tolerance_px} 像素。")
+
+    def _on_idle_gap_changed(self, threshold_ms: int, keep_ms: int) -> None:
+        """改「空时间判定阈值 / 清除后保留间隔」：写盘并同步批量条按钮。"""
+        self.config.set_idle_gap(threshold_ms=threshold_ms, keep_ms=keep_ms)
+        self.config.save()
+        self.event_list.set_idle_gap_params(self.config.idle_gap_threshold_ms,
+                                            self.config.idle_gap_keep_ms)
+
     def _on_theme_changed(self, mode: str) -> None:
         """切换界面主题（设置页入口）：写配置 → 整表换肤一次（§11 R5）。
 
@@ -3567,47 +3621,55 @@ class MainWindow(WindowShell):
         """
         self.player.speed = float(self.config.get("player.speed", 1.0) or 1.0)
         self.page_settings.load_from_config(self.config)
+        # 清除空时间：把判定阈值 / 保留间隔同步给批量条按钮
+        self.event_list.set_idle_gap_params(self.config.idle_gap_threshold_ms,
+                                            self.config.idle_gap_keep_ms)
         if reload_quick:
             self.page_quick.load_from_config(self.config)
         # 循环回放设置
         self.player.set_loop(self.config.loop_mode, self.config.loop_count)
         self.page_library.set_loop(self.config.loop_mode, self.config.loop_count)
         mode = self.config.get("player.default_mode", MODE_TIMED)
-        self._initializing = True
-        try:
-            self.mode_combo.setCurrentIndex(1 if mode == MODE_STEP else 0)
-        finally:
-            self._initializing = False
-    def _on_mode_changed(self, _index: int) -> None:
-        """切换回放模式：写回配置并给出对应提示。
+        self.set_play_mode(mode, persist=False)
 
-        第九阶段策略：用户通过下拉框切换模式时，若模式一仍在回放，
-        先停止当前回放（指针归零），再等用户用新模式的热键操作 ——
-        两个执行通道互斥，与 _enter_step_mode 一致。
+    @property
+    def play_mode(self) -> str:
+        """当前回放模式（``MODE_TIMED`` / ``MODE_STEP``）。界面已无模式下拉。"""
+        return self._play_mode
+
+    def set_play_mode(self, mode: str, *, persist: bool = True) -> None:
+        """切换回放模式：热键与启动配置是唯一入口。
+
+        2026-12-28 用户要求删除 GUI 上的回放模式下拉 —— 模式一只由 F6/F7 驱动、
+        模式二只由 PageDown/PageUp 驱动，当前模式由状态栏文字体现。
+        ``persist=True`` 时写回配置；热键自动切模式走 ``persist=False``，
+        不改用户下次启动的默认值（与第九阶段策略一致）。
         """
-        self.config.set("player.default_mode", self.mode_combo.currentData())
-        self.config.save()
-        if getattr(self, "_initializing", False):
-            return
-        if self.state in (State.REPLAYING, State.PAUSED):
-            self.stop_replay()
-        if self.mode_combo.currentData() == MODE_STEP:
-            self._set_message("已切换到模式二（单步热键执行）：PageDown 下一步，PageUp 上一步。")
-        else:
-            self._set_message("已切换到模式一（原速回放）：F6 开始，F7 暂停/继续，F8 停止。")
+        mode = MODE_STEP if mode == MODE_STEP else MODE_TIMED
+        changed = mode != self._play_mode
+        self._play_mode = mode
+        if persist:
+            self.config.set("player.default_mode", mode)
+            self.config.save()
+        # 模式二下循环控件置灰（6.8）；切回模式一原样恢复
+        self.page_library.set_step_mode(mode == MODE_STEP)
+        if changed and persist and not getattr(self, "_initializing", False):
+            # 两个执行通道互斥：真在放的时候切模式，先停回放（指针归零）
+            if self.state in (State.REPLAYING, State.PAUSED):
+                self.stop_replay()
+            if mode == MODE_STEP:
+                self._set_message("已切换到模式二（单步热键执行）：PageDown 下一步，PageUp 上一步。")
+            else:
+                self._set_message("已切换到模式一（原速回放）：F6 开始，F7 暂停/继续，F8 停止。")
         self._refresh_status()
 
     def _ensure_mode(self, mode: str, action: str) -> bool:
         """确保处于指定模式后再执行动作；模式二的动作不允许在此入口触发。"""
-        if self.mode_combo.currentData() == mode:
+        if self._play_mode == mode:
             return True
         if mode == MODE_TIMED:
             self._set_message(f"{action}会自动切回模式一（原速回放）。")
-            self._initializing = True
-            try:
-                self.mode_combo.setCurrentIndex(0)
-            finally:
-                self._initializing = False
+            self.set_play_mode(MODE_TIMED, persist=False)
             self.config.set("player.default_mode", MODE_TIMED)
             self._refresh_status()
             return True
@@ -3644,7 +3706,6 @@ class MainWindow(WindowShell):
         self.btn_start_play.setEnabled(editing and has_content)
         self.btn_pause_play.setEnabled(replaying)
         self.btn_stop_play.setEnabled(replaying)
-        self.mode_combo.setEnabled(editing)
         self.btn_reset_step.setEnabled(editing)
         self.btn_clear.setEnabled(editing)
         self.script_name_edit.setEnabled(editing)
@@ -3741,7 +3802,7 @@ class MainWindow(WindowShell):
 
     def _refresh_status(self) -> None:
         """刷新状态栏的模式、步骤进度、事件数、循环轮数与热键提示。"""
-        mode = self.mode_combo.currentData()
+        mode = self._play_mode
         mode_text = {
             State.RECORDING: "录制中",
             State.RECORD_PAUSED: "录制已暂停",
@@ -3841,7 +3902,7 @@ class MainWindow(WindowShell):
         elif self.state in (State.REPLAYING, State.PAUSED):
             parts.append(part("play_toggle", "暂停"))
             parts.append(part("play_stop", "停止"))
-        elif self.mode_combo.currentData() == MODE_STEP:
+        elif self._play_mode == MODE_STEP:
             parts.append(part("step_next", "下一步"))
             parts.append(part("step_prev", "上一步"))
             parts.append(part("step_reset", "重置"))
@@ -4050,15 +4111,15 @@ class MainWindow(WindowShell):
                 f"正在录制：{len(self._script_events)} 条事件 / {len(self._script_steps)} 步"
             )
 
-        if self._pending_highlights:
+        if self._pending_highlight >= 0:
             # BUG 修复：模式一的进度必须和高亮一起刷新。
             # 回放线程不会触发状态机切换，之前只有 highlight 在变、
             # 状态栏一直停在「步骤 0 / N」，看起来像没在回放。
             # 这里不再按 state 过滤：回放刚结束的那一批也需要落到界面上。
-            row = self._step_row_for_raw(self._pending_highlights[-1])
+            row = self._step_row_for_raw(self._pending_highlight)
             self.event_list.highlight(row)
             self._update_step_progress(row)
-            self._pending_highlights = []
+            self._pending_highlight = -1
 
         # 循环轮次实时刷新：_loop_round 在回放线程里递增，不会触发
         # 状态机切换，_refresh_status() 不会跟着调用，轮次文本会停在

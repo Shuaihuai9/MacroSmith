@@ -529,7 +529,7 @@ class TestTimedReplay:
         events = events or _sample_events()
         _load_into_window(window, events)
         _install_null_controllers(window)
-        window.mode_combo.setCurrentIndex(0)     # 模式一
+        window.set_play_mode(MODE_TIMED)     # 模式一
         _pump(qapp, 60)
         return events
 
@@ -599,7 +599,7 @@ class TestStepMode:
         events = _sample_events()
         _load_into_window(window, events)
         _install_null_controllers(window)
-        window.mode_combo.setCurrentIndex(1)     # 模式二
+        window.set_play_mode(MODE_STEP)     # 模式二
         _pump(qapp, 60)
         return events
 
@@ -684,7 +684,7 @@ class TestStepMode:
         assert window.player.step_index == 4
 
     def test_step_next_without_content(self, window):
-        window.mode_combo.setCurrentIndex(1)
+        window.set_play_mode(MODE_STEP)
         window.step_next()
         assert "没有可执行的步骤" in window.message_label.text()
 
@@ -1016,7 +1016,7 @@ class TestHotkeys:
         assert "F6" in window.hotkey_label.text()
 
     def test_step_mode_hints(self, window, qapp):
-        window.mode_combo.setCurrentIndex(1)
+        window.set_play_mode(MODE_STEP)
         _pump(qapp, 60)
         text = window.hotkey_label.text()
         assert "PageDown" in text and "PageUp" in text and "Home" in text
@@ -1087,10 +1087,10 @@ class TestHotkeys:
         assert window.player.speed == 2.0
 
     def test_mode_switch_persists(self, window, qapp):
-        window.mode_combo.setCurrentIndex(1)
+        window.set_play_mode(MODE_STEP)
         _pump(qapp, 60)
         assert Config(window.config.path).get("player.default_mode") == MODE_STEP
-        window.mode_combo.setCurrentIndex(0)
+        window.set_play_mode(MODE_TIMED)
         _pump(qapp, 60)
         assert Config(window.config.path).get("player.default_mode") == MODE_TIMED
 
@@ -1098,10 +1098,10 @@ class TestHotkeys:
         """模式二下点“开始录制”会自动切回模式一。"""
         monkeypatch.setattr(window.recorder, "start", lambda **kwargs: True)
         monkeypatch.setattr(window.recorder, "stop", lambda: [])
-        window.mode_combo.setCurrentIndex(1)
+        window.set_play_mode(MODE_STEP)
         _pump(qapp, 60)
         window.start_recording()
-        assert window.mode_combo.currentData() == MODE_TIMED
+        assert window.play_mode == MODE_TIMED
         assert window.state is State.RECORDING
         window.stop_recording()
         _pump(qapp, 80)
@@ -1127,11 +1127,11 @@ class TestHotkeysAnyMode:
     def test_f6_in_step_mode_switches_to_timed_and_plays(self, window, qapp):
         """模式二下按 F6：自动切到模式一并开始原速回放。"""
         self._prepare(window, qapp)
-        window.mode_combo.setCurrentIndex(1)
+        window.set_play_mode(MODE_STEP)
         _pump(qapp, 60)
         window._on_hotkey_action("play_toggle")
         _pump(qapp, 60)
-        assert window.mode_combo.currentData() == MODE_TIMED
+        assert window.play_mode == MODE_TIMED
         assert window.state is State.REPLAYING
         assert "模式一" in window.mode_label.text()
         window.stop_replay()
@@ -1140,11 +1140,11 @@ class TestHotkeysAnyMode:
     def test_f7_in_step_mode_starts_timed_replay(self, window, qapp):
         """模式二下按 F7：视为切到模式一并开始回放。"""
         self._prepare(window, qapp)
-        window.mode_combo.setCurrentIndex(1)
+        window.set_play_mode(MODE_STEP)
         _pump(qapp, 60)
         window._on_hotkey_action("pause_toggle")
         _pump(qapp, 60)
-        assert window.mode_combo.currentData() == MODE_TIMED
+        assert window.play_mode == MODE_TIMED
         assert window.state is State.REPLAYING
         window.stop_replay()
         _pump(qapp, 60)
@@ -1152,10 +1152,11 @@ class TestHotkeysAnyMode:
     def test_f8_stops_replay_in_any_mode(self, window, qapp):
         """F8 任何模式下都停止当前回放。"""
         self._prepare(window, qapp)
-        window.mode_combo.setCurrentIndex(0)
+        window.set_play_mode(MODE_TIMED)
         window.start_replay()
-        _pump(qapp, 120)
-        assert window.state is State.REPLAYING
+        # 固定 _pump(120) 在满负载全量跑时偶尔等不到状态切换（2026-12-29
+        # 偶发一次），改为轮询等待，语义不变但不再看运气。
+        assert _wait_until(qapp, lambda: window.state is State.REPLAYING)
         window._on_hotkey_action("play_stop")
         _pump(qapp, 60)
         assert window.state is State.IDLE
@@ -1166,7 +1167,7 @@ class TestHotkeysAnyMode:
         self._prepare(window, qapp)
         window._on_hotkey_action("step_next")
         _pump(qapp, 60)
-        assert window.mode_combo.currentData() == MODE_STEP
+        assert window.play_mode == MODE_STEP
         assert window.player.step_index == 1
         window._on_hotkey_action("play_stop")
         _pump(qapp, 60)
@@ -1179,14 +1180,14 @@ class TestHotkeysAnyMode:
         策略：两个执行通道互斥（见 _enter_step_mode 注释）。
         """
         self._prepare(window, qapp)
-        window.mode_combo.setCurrentIndex(0)
+        window.set_play_mode(MODE_TIMED)
         window.start_replay()
         _pump(qapp, 120)
         assert window.state is State.REPLAYING
         window._on_hotkey_action("step_next")
         _pump(qapp, 60)
         assert window.state is State.IDLE, "回放应先被停止"
-        assert window.mode_combo.currentData() == MODE_STEP
+        assert window.play_mode == MODE_STEP
         assert window.player.step_index == 1, "停止后应执行第一步"
         assert "模式二" in window.mode_label.text()
 
@@ -1197,21 +1198,21 @@ class TestHotkeysAnyMode:
         _pump(qapp, 60)
         assert window.player.step_index == 1
         # 手动切回模式一（模拟用户在模式一界面下按 Home）
-        window.mode_combo.setCurrentIndex(0)
+        window.set_play_mode(MODE_TIMED)
         _pump(qapp, 60)
         window._on_hotkey_action("step_reset")
         _pump(qapp, 60)
         assert window.player.step_index == 0
-        assert window.mode_combo.currentData() == MODE_STEP
+        assert window.play_mode == MODE_STEP
 
     def test_ui_mode_switch_during_replay_stops_replay(self, window, qapp):
-        """回放中通过下拉框切模式：先停止当前回放。"""
+        """回放中切模式（接口/热键）：先停止当前回放。"""
         self._prepare(window, qapp)
-        window.mode_combo.setCurrentIndex(0)
+        window.set_play_mode(MODE_TIMED)
         window.start_replay()
         _pump(qapp, 120)
         assert window.state is State.REPLAYING
-        window.mode_combo.setCurrentIndex(1)
+        window.set_play_mode(MODE_STEP)
         _pump(qapp, 60)
         assert window.state is State.IDLE
         assert "模式二" in window.mode_label.text()
@@ -1223,8 +1224,8 @@ class TestStatusBar:
         assert window.step_label.text().startswith("步骤 0 /")
         assert window.hotkey_label.text().startswith("热键：")
 
-    def test_mode_label_follows_combo(self, window, qapp):
-        window.mode_combo.setCurrentIndex(1)
+    def test_mode_label_follows_play_mode(self, window, qapp):
+        window.set_play_mode(MODE_STEP)
         _pump(qapp, 60)
         assert "模式二" in window.mode_label.text()
 
@@ -1405,7 +1406,7 @@ class TestModeOneStatusSync:
         events = self._timeline(6)
         _load_into_window(window, events)
         _install_null_controllers(window)
-        window.mode_combo.setCurrentIndex(0)
+        window.set_play_mode(MODE_TIMED)
         _pump(qapp, 60)
 
         assert len(window._script_steps) == 6
@@ -1433,7 +1434,7 @@ class TestModeOneStatusSync:
                 events.append(ep.make_scroll_event(i * 400, 0, -1, i, i))
         _load_into_window(window, events)
         _install_null_controllers(window)
-        window.mode_combo.setCurrentIndex(0)
+        window.set_play_mode(MODE_TIMED)
         window.start_replay()
         _pump(qapp, 900)
         assert window.state is State.REPLAYING, "此时应仍在回放中"
@@ -2074,7 +2075,7 @@ class TestMultiClickUnlimitedGUI:
 
         _load_into_window(window, self._clicks(8))
         _install_null_controllers(window)
-        window.mode_combo.setCurrentIndex(1)
+        window.set_play_mode(MODE_STEP)
         _pump(qapp, 40)
 
         seen: list[tuple[str, str]] = []
@@ -2597,7 +2598,7 @@ class TestScriptsPageStructure:
 
     def test_page_has_playback_controls(self, window):
         page = window.page_library
-        # 回放按钮在传输条上（第 3 份）；本页只保留回放设置控件与列表
+        # 回放按钮在传输条上（第 3 份）；本页只保留循环控件（已内联到传输条）与列表
         for attr in ("loop_combo", "spin_rounds", "round_label", "current_label",
                      "btn_new", "btn_refresh", "btn_release", "btn_open_dir"):
             assert hasattr(page, attr), attr
@@ -2637,36 +2638,44 @@ class TestScriptsPageStructure:
         _pump(qapp, 40)
         assert window.status_bar.isVisible()
 
-    def test_mode_combo_lives_on_scripts_page(self, window, qapp):
-        """模式下拉框必须在「回放与脚本」页的回放控制卡里。
+    def test_loop_settings_live_in_transport_no_mode_combo(self, window, qapp):
+        """2026-12-28 用户要求：删「回放设置 ▾」与回放模式下拉，循环控件直接内联。
 
         「控件建在哪一页」这类断言以前没有覆盖，正是第六阶段
         「测试全绿但用户找不到控件」翻车的根源，这里补上。
         """
-        from PySide6.QtWidgets import QComboBox
+        # 回放模式下拉已经彻底不存在（窗口上、脚本库页上都没有）
+        assert not hasattr(window, "mode_combo")
+        assert not hasattr(window.page_library, "mode_combo")
+        # 「回放设置 ▾」按钮与弹层也不存在
+        assert not hasattr(window.transport, "btn_play_settings")
+        assert not hasattr(window.transport, "play_settings_panel")
+        # 循环下拉直接挂在传输条上，任何页面都改得到
+        assert window.transport.isAncestorOf(window.page_library.loop_combo)
+        assert window.transport.isAncestorOf(window.page_library.spin_rounds)
+        # 录制页不持有这些控件（它自己的「类型筛选」下拉不算）
+        assert not window.page_record.isAncestorOf(window.page_library.loop_combo)
+        # 切模式的功能本身不受影响（入口改为热键/接口）
+        window.set_play_mode(MODE_STEP)
+        _pump(qapp, 40)
+        assert window.play_mode == MODE_STEP
+        window.set_play_mode(MODE_TIMED)
+        _pump(qapp, 40)
+        assert window.play_mode == MODE_TIMED
 
-        # 主窗口属性名不变，与回放页引用同一个实例
-        assert window.mode_combo is window.page_library.mode_combo
-        # 方案三：回放模式 / 循环 / 轮数装进传输条的「回放设置 ▾」弹出面板，
-        # 控件仍由脚本库页创建（上面的身份断言），但在任何页面都改得到
-        panel = window.transport.play_settings_panel
-        assert window.mode_combo in panel.findChildren(QComboBox)
-        assert window.page_library.loop_combo in panel.findChildren(QComboBox)
-        assert panel.objectName() == "MorePanel"
-        # 「回放设置」按钮一点就弹出、再点收起
-        window.transport.toggle_play_settings()
-        assert panel.isVisible()
-        window.transport.toggle_play_settings()
-        assert not panel.isVisible()
-        # 录制页不再持有模式下拉框
-        assert window.mode_combo not in window.page_record.findChildren(QComboBox)
-        # 切模式的功能本身不受影响
-        window.mode_combo.setCurrentIndex(1)
-        _pump(qapp, 40)
-        assert window.mode_combo.currentData() == MODE_STEP
-        window.mode_combo.setCurrentIndex(0)
-        _pump(qapp, 40)
-        assert window.mode_combo.currentData() == MODE_TIMED
+    def test_rounds_field_only_when_fixed(self, window, qapp):
+        """轮数输入框只在「固定轮数」时出现（用户 2026-12-28 明确要求）。"""
+        page = window.page_library
+        page.set_loop("none", 1)
+        _pump(qapp, 20)
+        assert page.rounds_box.isVisibleTo(page) is False
+        page.set_loop("infinite", 1)
+        _pump(qapp, 20)
+        assert page.rounds_box.isVisibleTo(page) is False
+        page.set_loop("fixed", 3)
+        _pump(qapp, 20)
+        assert page.rounds_box.isVisibleTo(page) is True
+        page.set_loop("none", 1)
 
 
 class TestLoopPlaybackGUI:
@@ -2790,7 +2799,6 @@ class TestLoopPlaybackGUI:
         # 回放状态写在传输条上：「已暂停 · …」；回放钮改成「▶ 继续」
         assert window.transport.status_label.text().startswith("已暂停")
         assert window.btn_start_play.text() == "▶ 继续"
-        assert window.page_library.mode_hint.text() == "回放已暂停…"
         window.stop_replay()
         _pump(qapp, 60)
         assert window.transport.status_label.text().startswith("空闲")
@@ -4209,7 +4217,7 @@ class TestHandoffBetweenReplayAndStep:
         window.step_next()
         _pump(qapp, 30)
         assert window.player.step_index == 3
-        assert window.mode_combo.currentData() == MODE_STEP
+        assert window.play_mode == MODE_STEP
 
     def test_handoff_message_announces_resume_point(self, window, qapp):
         """切到单步时要说清「接着第几步」，否则用户以为又从头了。"""
@@ -4250,7 +4258,7 @@ class TestHandoffBetweenReplayAndStep:
 
         window._on_hotkey_action("play_toggle")       # 等价于 F6
         _pump(qapp, 40)
-        assert window.mode_combo.currentData() == MODE_TIMED
+        assert window.play_mode == MODE_TIMED
         assert window.player.position == 4, "应从第 3 步（事件 4）接着放"
         assert "接着回放" in window.message_label.text()
         window.stop_replay()
@@ -6305,3 +6313,187 @@ class TestStepFormRound10:
         finally:
             button.deleteLater()
 
+
+
+# ---------------------------------------------------------------------------
+# 2026-12-28 · 6.6 / 6.8 / 6.10 回归
+# ---------------------------------------------------------------------------
+class TestPendingHighlightSingleValue:
+    """6.6：回放高亮只保留「最近一条」，不再用会无限增长的 list。"""
+
+    def test_only_latest_index_kept(self, window):
+        assert isinstance(window._pending_highlight, int)
+        window._on_player_event(3, {})
+        window._on_player_event(9, {})
+        assert window._pending_highlight == 9
+        assert not hasattr(window, "_pending_highlights"), "旧 list 必须彻底移除"
+
+    def test_flush_resets_to_none(self, window):
+        window._on_player_event(5, {})
+        window._flush_ui_buffers()
+        assert window._pending_highlight == -1
+
+
+class TestLoopControlsInStepMode:
+    """6.8：模式二下循环设置整组置灰，并说明为什么不生效。"""
+
+    def test_step_mode_disables_loop_controls(self, window):
+        page = window.page_library
+        page.set_step_mode(True)
+        assert page.loop_combo.isEnabled() is False
+        assert page.spin_rounds.isEnabled() is False
+        assert "模式二" in page.loop_combo.toolTip()
+        page.set_step_mode(False)
+        assert page.loop_combo.isEnabled() is True
+        assert "模式二" not in page.loop_combo.toolTip()
+
+    def test_round_field_only_in_timed_fixed(self, window):
+        page = window.page_library
+        page.set_loop("fixed", 3)          # 模式一 + 固定轮数：轮数可填
+        assert page.spin_rounds.isEnabled() is True
+        page.set_step_mode(True)
+        assert page.spin_rounds.isEnabled() is False
+        page.set_step_mode(False)
+
+    def test_switching_play_mode_updates_controls(self, window):
+        page = window.page_library
+        window.set_play_mode(MODE_STEP)
+        assert window.play_mode == MODE_STEP
+        assert page.loop_combo.isEnabled() is False
+        window.set_play_mode(MODE_TIMED)
+        assert window.play_mode == MODE_TIMED
+        assert page.loop_combo.isEnabled() is True
+
+
+class TestMergeThresholdsUI:
+    """6.10：设置页可调双击判定窗口 / 坐标容差，改完立即写盘并对当前列表重算。"""
+
+    def test_fields_loaded_from_config(self, window):
+        page = window.page_settings
+        assert page.spin_merge_gap.value() == 500
+        assert page.spin_merge_tol.value() == 5
+
+    def test_changing_gap_updates_config_and_options(self, window):
+        page = window.page_settings
+        page.spin_merge_gap.setValue(820)
+        assert window.config.merge_gap_ms == 820
+        assert Config(window.config.path).merge_gap_ms == 820
+        assert window.config.merge_options().multi_click_gap_ms == 820
+        assert "820" in window.message_label.text()
+
+    def test_changing_tolerance(self, window):
+        page = window.page_settings
+        page.spin_merge_tol.setValue(20)
+        assert window.config.merge_tolerance_px == 20
+        assert window.config.merge_options().click_tolerance_px == 20
+
+    def test_system_double_click_value_in_range(self):
+        from ui.settings import system_double_click_ms
+
+        assert 100 <= system_double_click_ms() <= 2000
+
+    def test_take_system_button_is_primary_blue(self, window):
+        """2026-12-28 用户验收反馈：「取系统双击速度」要蓝底白字，不要幽灵按钮。"""
+        button = window.page_settings.btn_merge_system
+        assert button.objectName() == "PrimaryButton"
+        assert button.text() == "取系统双击速度"
+
+
+# ===========================================================================
+# 清除空时间（2026-12-29）：批量条按钮 + 悬停预览 + 设置页参数
+# ===========================================================================
+class TestClearIdleGapsUI:
+    """按钮置灰规则 / tooltip 预览数字 / 设置项读写与下限联动。"""
+
+    @staticmethod
+    def _idle_events():
+        """5 步，步间空档 300 / 5000 / 4000 / 250 毫秒（默认阈值 1.5 秒下两段可清）。"""
+        return [
+            ep.make_click_event(0, "press", "left", 10, 10),
+            ep.make_click_event(40, "release", "left", 10, 10),
+            ep.make_click_event(340, "press", "left", 20, 20),
+            ep.make_click_event(380, "release", "left", 20, 20),
+            ep.make_click_event(5380, "press", "left", 30, 30),
+            ep.make_click_event(5420, "release", "left", 30, 30),
+            ep.make_key_event(9420, "press", "vk:65", 65),
+            ep.make_key_event(9460, "release", "vk:65", 65),
+            ep.make_click_event(9710, "press", "left", 40, 40),
+            ep.make_click_event(9750, "release", "left", 40, 40),
+        ]
+
+    def _prepare(self, window, qapp):
+        _load_into_window(window, self._idle_events())
+        _install_null_controllers(window)
+        _pump(qapp, 60)
+
+    def test_settings_fields_loaded_from_config(self, window):
+        page = window.page_settings
+        assert page.spin_idle_threshold.value() == 1500
+        assert page.spin_idle_keep.value() == 520
+
+    def test_changing_settings_updates_config(self, window):
+        page = window.page_settings
+        page.spin_idle_threshold.setValue(5000)
+        assert window.config.idle_gap_threshold_ms == 5000
+        assert Config(window.config.path).idle_gap_threshold_ms == 5000
+        page.spin_idle_keep.setValue(800)
+        assert window.config.idle_gap_keep_ms == 800
+        # 批量条按钮的判定参数跟着同步
+        assert window.event_list._idle_threshold_ms == 5000
+        assert window.event_list._idle_keep_ms == 800
+
+    def test_keep_floor_follows_double_click_window(self, window, qapp):
+        """保留间隔下限跟随「双击判定窗口 + 20」：窗口调大时下限自动抬升。"""
+        page = window.page_settings
+        page.spin_merge_gap.setValue(820)
+        _pump(qapp, 30)
+        assert page.spin_idle_keep._minimum == 840
+        assert window.config.idle_gap_keep_ms == 840   # 原值 520 被夹到新下限
+        page.spin_merge_gap.setValue(500)               # 还原
+        _pump(qapp, 20)
+
+    def test_button_enabled_only_when_idle_gaps_exist(self, window, qapp):
+        self._prepare(window, qapp)
+        editor = window.event_list
+        # 只勾步1（前面仅 300ms 空档）→ 无可清 → 置灰
+        editor.set_checked([1])
+        _pump(qapp, 30)
+        assert editor.btn_clear_gap.isEnabled() is False
+        assert "没有超过 1.5 秒" in editor.btn_clear_gap.toolTip()
+        # 置灰原因同时写在常驻提示行（置灰按钮收不到悬停，tooltip 弹不出来）
+        hint = editor.footer_hint.text()
+        assert "没有超过 1.5 秒的空档" in hint
+        assert "最长 0.30 秒" in hint
+        # 勾上步3（前面 5000ms）→ 可清 → 可点，tooltip 带预览数字
+        editor.set_checked([1, 2])
+        _pump(qapp, 30)
+        assert editor.btn_clear_gap.isEnabled() is True
+        tip = editor.btn_clear_gap.toolTip()
+        assert "1 段空档" in tip
+        assert "4.48 秒可清" in tip
+        # 有可清空档时提示行回到通用操作说明
+        assert editor.footer_hint.text() == editor._FOOTER_HINT_DEFAULT
+
+    def test_clear_gap_action_trims_and_reports(self, window, qapp):
+        self._prepare(window, qapp)
+        editor = window.event_list
+        before_ms = ep.events_duration_ms(window._script_events)
+        editor.set_checked([1, 2, 3, 4])
+        window._on_edit_action("clear_gap")
+        _pump(qapp, 60)
+        assert ep.events_duration_ms(window._script_events) == before_ms - 4480 - 3480
+        assert "已清除 2 段空时间" in window.message_label.text()
+        assert "可还原" in window.message_label.text()
+        # 步骤数不变、勾选保留
+        assert editor.row_count == 5
+        assert editor.checked_indices() == [1, 2, 3, 4]
+        # 清完之后再点：无可清 → 状态栏提示
+        window._on_edit_action("clear_gap")
+        assert "没有超过" in window.message_label.text()
+
+    def test_button_listed_in_editing_toggle(self, window):
+        """录制/回放中按钮一并禁用（set_editing_enabled 的按钮清单里有它）。"""
+        editor = window.event_list
+        editor.set_editing_enabled(False)
+        assert editor.btn_clear_gap.isEnabled() is False
+        editor.set_editing_enabled(True)

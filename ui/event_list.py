@@ -5,7 +5,7 @@
     │ ☐  1  点击   左键单击 @(760,468)              00:00.12 → 00:00.30 │
     │ ☐  2  移动   移动到 (100,200)（合并 5 帧）    00:00.30 → 00:00.30 │
     └──────────────────────────────────────────────────────────────────┘
-    已选 3 步  [删除][上移][下移][拆成单击]        [全选][反选][清除选择][类型▾][全选此类型]
+    已选 3 步  [删除][上移][下移][拆成单击][编辑][清除空时间]   [全选][反选][清除选择][类型▾][全选此类型]
     单击 = 选中并编辑 · 双击 = 试执行这步 · 框选 = 批量 · 悬停行尾出 ✎ ↑ ↓ ✕
 
 * 2026-12-27（方案三第 2 份）：删掉「选中步骤详情卡」与常驻批量栏；批量操作收进
@@ -274,6 +274,10 @@ class EventListWidget(QWidget):
     insert_requested = Signal()          # 「＋ 插入新步骤」→ 右侧编辑区切到插入面板
     row_action = Signal(str, int)        # 行内悬停操作：(edit / up / down / delete, 行号)
 
+    # 底部提示行平时显示的通用操作说明（置灰「清除空时间」时会被换成原因）
+    _FOOTER_HINT_DEFAULT = (
+        "单击 = 选中并编辑 · 双击 = 试执行这步 · 框选 = 批量 · 悬停行尾出 ✎ ↑ ↓ ✕")
+
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self._steps: list[Step] = []
@@ -290,6 +294,9 @@ class EventListWidget(QWidget):
         self._drag_just_ended = False
         self._drag_press_pos = None
         self._syncing = False
+        # 「清除空时间」的判定参数（主窗口按配置同步进来，见 set_idle_gap_params）
+        self._idle_threshold_ms = 1500
+        self._idle_keep_ms = 520
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
@@ -405,8 +412,11 @@ class EventListWidget(QWidget):
         self.btn_down = self._tool_button("下移", "把勾选的步骤整体下移一格", icon_name=icons.ICON_ARROW_DOWN)
         self.btn_split = self._tool_button("拆成单击", "把勾选里的连击步骤拆成 N 个独立单击（拆开后不会再被自动合并）")
         self.btn_edit_step = self._tool_button("编辑", "编辑第一个勾选的步骤（双击时间列同效）", icon_name=icons.ICON_EDIT)
+        self.btn_clear_gap = self._tool_button(
+            "清除空时间",
+            "把勾选步骤之间超长的空白等待压短，正常节奏原样保留（参数见设置页「步骤编辑」）")
         for btn in (self.btn_delete, self.btn_up, self.btn_down,
-                    self.btn_split, self.btn_edit_step):
+                    self.btn_split, self.btn_edit_step, self.btn_clear_gap):
             actions.addWidget(btn)
         actions.addStretch(1)
 
@@ -439,8 +449,9 @@ class EventListWidget(QWidget):
         self.empty_hint.hide()
 
         # ---------------- 底部操作提示 ----------------
-        self.footer_hint = QLabel(
-            "单击 = 选中并编辑 · 双击 = 试执行这步 · 框选 = 批量 · 悬停行尾出 ✎ ↑ ↓ ✕")
+        # 平时显示通用操作提示；「清除空时间」置灰时改显示置灰原因
+        #（置灰按钮在 Qt 里收不到悬停事件，tooltip 弹不出来，只能靠这行）。
+        self.footer_hint = QLabel(self._FOOTER_HINT_DEFAULT)
         self.footer_hint.setObjectName("Hint")
         card_layout.addWidget(self.footer_hint)
 
@@ -460,6 +471,7 @@ class EventListWidget(QWidget):
         self.btn_edit_step.clicked.connect(self._emit_edit)
         self.btn_clear.clicked.connect(self.clear_selection)
         self.btn_split.clicked.connect(self._emit_split)
+        self.btn_clear_gap.clicked.connect(self._emit_clear_gap)
 
         self.table.cellClicked.connect(self._on_cell_clicked)
         # 框选：视图自己维护行选中态，这里把它翻译成复选框勾选
@@ -987,6 +999,22 @@ class EventListWidget(QWidget):
         if self.checked_count:
             self.edit_requested.emit("split")
 
+    def _emit_clear_gap(self) -> None:
+        """请求清除勾选步骤里的超长空档（无可清时按钮本就置灰）。"""
+        if self.checked_count:
+            self.edit_requested.emit("clear_gap")
+
+    def set_idle_gap_params(self, threshold_ms: int, keep_ms: int) -> None:
+        """主窗口把配置里的「空时间判定阈值 / 保留间隔」同步进来。"""
+        self._idle_threshold_ms = max(1, int(threshold_ms))
+        self._idle_keep_ms = max(0, int(keep_ms))
+        self._update_toolbar()
+
+    def _idle_gap_preview(self) -> list[tuple[int, int]]:
+        """当前勾选里超过阈值的空档清单（下标, 空档毫秒），供按钮预览与置灰。"""
+        return ep.idle_gap_info(self._steps, self.checked_indices(),
+                                self._idle_threshold_ms)
+
     def _has_multi_checked(self) -> bool:
         """勾选里是否包含可拆分的连击 / 多击步骤（决定「拆成单击」可见性）。"""
         return any(
@@ -1139,12 +1167,60 @@ class EventListWidget(QWidget):
         self.btn_edit_step.setEnabled(editing and has_steps and self.mode_row() >= 0)
         self.btn_insert.setEnabled(editing)
 
+        # 「清除空时间」：勾选里有超阈值空档才可点，悬停 tooltip 顺带预览可清量
+        idle = self._idle_gap_preview()
+        self.btn_clear_gap.setEnabled(editing and bool(idle))
+        self.btn_clear_gap.setToolTip(self._idle_gap_tooltip(idle))
+        self._update_footer_hint(editing, count, idle)
+
         # 批量条只在有勾选时浮出；「拆成单击」只在勾选里含连击时露脸
         self.batch_bar.setVisible(editing and count > 0)
         self.btn_split.setVisible(self._has_multi_checked())
         if count:
             self.selection_label.setText(f"已选 {count} 步")
         self.selection_changed.emit(count)
+
+    def _idle_gap_longest(self) -> int:
+        """勾选步骤里最长的一段空档（毫秒），供置灰原因说明用。"""
+        checked = sorted(i for i in self._checked if 0 <= i < len(self._steps))
+        if not checked or not self._steps:
+            return 0
+        gaps = ep.step_gaps(self._steps)
+        return max((gaps[i] for i in checked), default=0)
+
+    def _update_footer_hint(self, editing: bool, count: int,
+                            idle: list[tuple[int, int]]) -> None:
+        """底部提示行：平时给操作说明，「清除空时间」置灰时直接说清原因。
+
+        置灰按钮在 Qt 里收不到悬停事件，tooltip 根本弹不出来，所以把
+        「为什么不能点」（没有超阈值空档、当前最长才多少）写在常驻提示行
+        上，用户不用猜（方案甲，2026-12-29）。
+        """
+        if editing and count > 0 and not idle:
+            longest = self._idle_gap_longest()
+            # 文案压在一行内（提示行不换行，超宽会被裁掉尾巴）
+            self.footer_hint.setText(
+                f"清除空时间：这 {count} 步里没有超过 "
+                f"{self._idle_threshold_ms / 1000:g} 秒的空档"
+                f"（最长 {longest / 1000:.2f} 秒）· 阈值见 设置")
+        else:
+            self.footer_hint.setText(self._FOOTER_HINT_DEFAULT)
+
+    def _idle_gap_tooltip(self, idle: list[tuple[int, int]]) -> str:
+        """「清除空时间」的悬停预览：有几段可清、共多少秒、清完总时长多少。"""
+        threshold_s = self._idle_threshold_ms / 1000
+        keep_ms = self._idle_keep_ms
+        if not idle:
+            return (f"勾选的步骤之间没有超过 {threshold_s:g} 秒的空档，没有可清的死等。\n"
+                    f"阈值可在 设置 → 步骤编辑 里调整。")
+        total_ms = self._steps[-1].t_end if self._steps else 0
+        saved_ms = sum(gap - keep_ms for _i, gap in idle)
+        after_ms = max(0, total_ms - saved_ms)
+        return (f"把勾选步骤之间 ≥{threshold_s:g} 秒 的空档压到 {keep_ms} 毫秒，"
+                f"其余节奏原样保留。\n"
+                f"选中的步骤里有 {len(idle)} 段空档，共 {saved_ms / 1000:g} 秒可清；"
+                f"清后总时长 {total_ms / 1000:g} 秒 → {after_ms / 1000:g} 秒。\n"
+                f"清除后未保存前，重新载入脚本可还原。")
 
     # ==================================================================
     # 高亮（当前执行行）
@@ -1188,7 +1264,8 @@ class EventListWidget(QWidget):
                        self.btn_clear, self.btn_select_kind, self.kind_combo,
                        self.btn_delete, self.btn_up, self.btn_down,
                        self.btn_split, self.btn_save, self.btn_edit_step,
-                       self.btn_insert, self.btn_append_record):
+                       self.btn_insert, self.btn_append_record,
+                       self.btn_clear_gap):
             button.setEnabled(enabled)
         if enabled:
             self._update_toolbar()

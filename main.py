@@ -429,11 +429,12 @@ def run_startup_check(app, window, log) -> int:
                               and not hasattr(page, "btn_play")),
          "传输条 54px 常驻：录制 / 回放 / 暂停 / 停止在任何页面 1 击可达"
          "（主舞台大圆钮已退场）"),
-        ("回放设置在传输条", (window.mode_combo is page.mode_combo
-         and window.mode_combo not in window.page_record.findChildren(QWidget)
-         and window.mode_combo in window.transport.play_settings_panel.findChildren(
-             QComboBox)),
-         "传输条「回放设置 ▾」弹出面板：模式一/模式二 · 循环 · 轮数"),
+        ("循环设置在传输条", (window.transport.isAncestorOf(page.loop_combo)
+                          and not hasattr(window, "mode_combo")
+                          and not hasattr(page, "mode_combo")
+                          and not hasattr(window.transport, "play_settings_panel")),
+         "传输条右侧直接放循环下拉：没有「回放设置 ▾」弹层，也没有回放模式下拉"
+         "（模式只用热键切换）；轮数框只在「固定轮数」时出现"),
         ("循环回放设置", window.config.loop_mode in ("none", "fixed", "infinite"),
          f"模式={window.config.loop_mode} 轮数={window.config.loop_count}"),
         ("脚本库行内操作", page.HOVER_OP_ACTIONS == ("load", "rename", "duplicate", "delete"),

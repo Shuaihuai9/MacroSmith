@@ -94,6 +94,9 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "merge": {
         "combo": True,        # 自动把 修饰键+普通键 合并成「组合键 Ctrl+V」
         "multi_click": True,  # 自动把连续快速点击合并成「鼠标双击 / 三击」
+        # 双击 / N 连击的判定阈值（2026-12-28，6.10）：设置页可调
+        "multi_click_gap_ms": 500,   # 相邻两次按下的最大间隔（默认对齐系统双击速度）
+        "click_tolerance_px": 5,     # 连击之间允许的坐标偏差（像素）
     },
     "loop": {
         "mode": "none",       # none = 不循环，fixed = 固定轮数，infinite = 无限循环
@@ -376,13 +379,35 @@ class Config:
         self.set("hotkey_exclusive", bool(exclusive))
 
     def merge_options(self) -> "MergeOptions":
-        """自动合并开关（组合键 / 双击三击）。"""
+        """自动合并开关与阈值（组合键 / 双击三击 / 判定窗口 / 坐标容差）。"""
         from core.event_parser import MergeOptions
 
         return MergeOptions(
             combo=bool(self.get("merge.combo", True)),
             multi_click=bool(self.get("merge.multi_click", True)),
+            click_tolerance_px=self.merge_tolerance_px,
+            multi_click_gap_ms=self.merge_gap_ms,
         )
+
+    @staticmethod
+    def _clamp_int(value, default: int, low: int, high: int) -> int:
+        try:
+            number = int(value)
+        except (TypeError, ValueError):
+            return default
+        return max(low, min(high, number))
+
+    @property
+    def merge_gap_ms(self) -> int:
+        """双击 / 连击的判定窗口（毫秒），夹在 100–2000。"""
+        return self._clamp_int(self.get("merge.multi_click_gap_ms", 500),
+                               500, 100, 2000)
+
+    @property
+    def merge_tolerance_px(self) -> int:
+        """连击允许的坐标偏差（像素），夹在 0–50。"""
+        return self._clamp_int(self.get("merge.click_tolerance_px", 5),
+                               5, 0, 50)
 
     @property
     def merge_combo(self) -> bool:
@@ -393,11 +418,53 @@ class Config:
         return bool(self.get("merge.multi_click", True))
 
     def set_merge(self, combo: Optional[bool] = None,
-                  multi_click: Optional[bool] = None) -> None:
+                  multi_click: Optional[bool] = None,
+                  multi_click_gap_ms: Optional[int] = None,
+                  click_tolerance_px: Optional[int] = None) -> None:
         if combo is not None:
             self.set("merge.combo", bool(combo))
         if multi_click is not None:
             self.set("merge.multi_click", bool(multi_click))
+        if multi_click_gap_ms is not None:
+            self.set("merge.multi_click_gap_ms",
+                     self._clamp_int(multi_click_gap_ms, 500, 100, 2000))
+        if click_tolerance_px is not None:
+            self.set("merge.click_tolerance_px",
+                     self._clamp_int(click_tolerance_px, 5, 0, 50))
+
+    # ------------------------------------------------------------------
+    # 清除空时间（2026-12-29）：批量条按钮的判定阈值与保留间隔
+    # ------------------------------------------------------------------
+    @property
+    def idle_gap_threshold_ms(self) -> int:
+        """「空时间」判定阈值（毫秒）：空档不小于它才算死等，夹在 500–60000。"""
+        return self._clamp_int(self.get("edit.idle_gap_threshold_ms", 1500),
+                               1500, 500, 60000)
+
+    @property
+    def idle_gap_keep_ms(self) -> int:
+        """清除后每段空档保留的最短间隔（毫秒）。
+
+        下限动态取「双击判定窗口 + 20」：保留间隔一旦短于连击判定窗口，
+        相隔数秒的两次同点单击会被重新合并成双击（§6.11 已确认边界标记
+        不落盘），所以默认值与下限都跟着 :attr:`merge_gap_ms` 走——
+        判定窗口调大时本项的下限自动抬升，读值时同步夹紧，永不被合并。
+        """
+        low = self.merge_gap_ms + 20
+        default = max(520, low)
+        return self._clamp_int(self.get("edit.idle_gap_keep_ms", default),
+                               default, low, 5000)
+
+    def set_idle_gap(self, threshold_ms: Optional[int] = None,
+                     keep_ms: Optional[int] = None) -> None:
+        """写入「清除空时间」的两项参数（写前夹紧，越界值不落盘）。"""
+        if threshold_ms is not None:
+            self.set("edit.idle_gap_threshold_ms",
+                     self._clamp_int(threshold_ms, 3000, 500, 60000))
+        if keep_ms is not None:
+            low = self.merge_gap_ms + 20
+            self.set("edit.idle_gap_keep_ms",
+                     self._clamp_int(keep_ms, max(520, low), low, 5000))
 
     # ------------------------------------------------------------------
     # 界面主题（DESIGN_LANGUAGE §10）
@@ -648,6 +715,11 @@ class Config:
         for key in ("combo", "multi_click"):
             value = merge.get(key)
             merge[key] = True if value is None else bool(value)
+        # 连击判定阈值：手改配置文件写坏了也要能回落默认（6.10）
+        merge["multi_click_gap_ms"] = self._clamp_int(
+            merge.get("multi_click_gap_ms"), 500, 100, 2000)
+        merge["click_tolerance_px"] = self._clamp_int(
+            merge.get("click_tolerance_px"), 5, 0, 50)
 
         loop = self.data.setdefault("loop", {})
         from core.player import normalize_loop_count, normalize_loop_mode

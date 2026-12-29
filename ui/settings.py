@@ -39,6 +39,23 @@ def _unit_row(field: QWidget, unit: str) -> QWidget:
     lay.addStretch(1)
     return row
 
+
+def system_double_click_ms(default: int = 500) -> int:
+    """Windows 控制面板的「双击速度」（毫秒）；读不到时返回 ``default``。
+
+    ``GetDoubleClickTime`` 在 Windows 上恒有值（出厂 500），这是「我的手速比较慢」
+    最不需要用户自己去猜的那个数。非 Windows / 异常一律回落默认值。
+    """
+    try:
+        import ctypes
+
+        value = int(ctypes.windll.user32.GetDoubleClickTime())
+    except Exception:  # pragma: no cover - 非 Windows 或 API 不可用
+        return int(default)
+    if value <= 0:
+        return int(default)
+    return max(100, min(2000, value))
+
 # Qt 按键枚举名 -> 我们的键名 token 的后备映射（pynput 名与 Qt 名不完全一致）
 #
 # ★ 这里必须用 **Qt 的真实枚举名**（去掉 ``Key_`` 前缀再小写），别用 pynput 的
@@ -241,6 +258,8 @@ class SettingsPage(QWidget):
     options_saved = Signal(dict)      # {player.*: 值}
     exclusive_toggled = Signal(bool)  # 热键独占模式开关
     merge_changed = Signal(bool, bool)  # (自动合并组合键, 自动合并双击/三击)
+    merge_thresholds_changed = Signal(int, int)  # (双击判定窗口 ms, 连击坐标容差 px)
+    idle_gap_changed = Signal(int, int)  # (空时间判定阈值 ms, 清除后保留间隔 ms)
     theme_changed = Signal(str)       # 界面主题（system / light / dark），立即换肤
 
     def __init__(self, parent: QWidget | None = None) -> None:
@@ -364,6 +383,41 @@ class SettingsPage(QWidget):
         self.chk_merge_multi.toggled.connect(self._emit_merge)
         box.addWidget(self.chk_merge_multi)
 
+        # 判定阈值（6.10）：不同人的双击速度不一样，Windows 控制面板里也是可调的。
+        # 以前 500ms / 5px 写死在 core/event_parser.py，慢手双击会被拆成两下。
+        form_merge = QFormLayout()
+        form_merge.setLabelAlignment(Qt.AlignLeft | Qt.AlignVCenter)
+        form_merge.setFormAlignment(Qt.AlignLeft | Qt.AlignTop)
+        form_merge.setHorizontalSpacing(16)
+        form_merge.setVerticalSpacing(10)
+        self.spin_merge_gap = NumberField(100, 2000, 500)
+        self.spin_merge_gap.setFixedWidth(110)
+        self.spin_merge_gap.setToolTip(
+            "相邻两次点击的按下间隔小于该值才合并成双击 / 连击。\n"
+            "默认 500 毫秒，与 Windows 出厂的双击速度一致；\n"
+            "手慢的话按控制面板的「双击速度」调大一点。")
+        form_merge.addRow("双击判定窗口", _unit_row(self.spin_merge_gap, "毫秒"))
+        self.spin_merge_tol = NumberField(0, 50, 5)
+        self.spin_merge_tol.setFixedWidth(110)
+        self.spin_merge_tol.setToolTip(
+            "连击之间允许的坐标偏差：两次点击相距不超过该像素数才算同一次连击。\n"
+            "手抖得厉害可以调大一点。")
+        form_merge.addRow("连击坐标容差", _unit_row(self.spin_merge_tol, "像素"))
+        box.addLayout(form_merge)
+
+        sys_row = QHBoxLayout()
+        self.btn_merge_system = QPushButton("取系统双击速度", card)
+        self.btn_merge_system.setObjectName("PrimaryButton")   # 2026-12-28 用户要求：蓝底白字
+        self.btn_merge_system.setCursor(Qt.PointingHandCursor)
+        self.btn_merge_system.setToolTip(
+            "读 Windows 控制面板里的「双击速度」，填进上面的判定窗口。")
+        self.btn_merge_system.clicked.connect(self._use_system_double_click)
+        sys_row.addWidget(self.btn_merge_system)
+        sys_row.addStretch(1)
+        box.addLayout(sys_row)
+        for spin in (self.spin_merge_gap, self.spin_merge_tol):
+            spin.valueChanged.connect(self._emit_merge_thresholds)
+
         merge_hint = QLabel(
             "· 两个开关默认开启；关闭后保持原有拆分记录方式"
             "（组合键显示为「Ctrl 按下 / V 按下并释放 / Ctrl 释放」三步）。\n"
@@ -373,6 +427,46 @@ class SettingsPage(QWidget):
         merge_hint.setObjectName("Muted")
         merge_hint.setWordWrap(True)
         box.addWidget(merge_hint)
+        layout.addWidget(card)
+
+        # 卡 3.5「步骤编辑」（2026-12-29 清除空时间）
+        card, box = self._card("步骤编辑")
+        sub = QLabel("「清除空时间」按钮：把勾选步骤之间没动作的死等压短，"
+                     "正常节奏一格不动", card)
+        sub.setObjectName("Hint")
+        box.addWidget(sub)
+
+        form_idle = QFormLayout()
+        form_idle.setLabelAlignment(Qt.AlignLeft | Qt.AlignVCenter)
+        form_idle.setFormAlignment(Qt.AlignLeft | Qt.AlignTop)
+        form_idle.setHorizontalSpacing(16)
+        form_idle.setVerticalSpacing(10)
+        self.spin_idle_threshold = NumberField(500, 60000, 1500, step=100)
+        self.spin_idle_threshold.setFixedWidth(110)
+        self.spin_idle_threshold.setToolTip(
+            "步骤之间的空白超过该值才算「没意义的死等」，\n"
+            "「清除空时间」按钮只压这些超长空档，短间隔一律原样保留。\n"
+            "默认 1500 毫秒（1.5 秒）。")
+        form_idle.addRow("空时间判定阈值", _unit_row(self.spin_idle_threshold, "毫秒"))
+
+        self.spin_idle_keep = NumberField(520, 5000, 520, step=20)
+        self.spin_idle_keep.setFixedWidth(110)
+        self.spin_idle_keep.setToolTip(
+            "每段被清除的空档最后留下多少毫秒的「安全垫」。\n"
+            "下限跟随「双击判定窗口 + 20 毫秒」自动抬升：再短的话，\n"
+            "相隔数秒的两次同点单击会被重新合并成双击，所以调不到更短。")
+        form_idle.addRow("清除后保留间隔", _unit_row(self.spin_idle_keep, "毫秒"))
+        for spin in (self.spin_idle_threshold, self.spin_idle_keep):
+            spin.valueChanged.connect(self._emit_idle_gap)
+        box.addLayout(form_idle)
+
+        idle_hint = QLabel(
+            "· 只影响步骤编辑页「清除空时间」按钮的行为，不影响录制和回放。\n"
+            "· 清除只压超长空档，并留出保留间隔；短空档与步骤内部节奏原样保留。"
+        )
+        idle_hint.setObjectName("Muted")
+        idle_hint.setWordWrap(True)
+        box.addWidget(idle_hint)
         layout.addWidget(card)
 
         # 卡 4「界面」
@@ -606,6 +700,21 @@ class SettingsPage(QWidget):
             chk.blockSignals(True)
             chk.setChecked(bool(config.get(key, True)))
             chk.blockSignals(False)
+        # 判定阈值：读配置里已经清洗过的值（越界会夹回来）
+        self.spin_merge_gap.blockSignals(True)
+        self.spin_merge_gap.setValue(int(config.merge_gap_ms))
+        self.spin_merge_gap.blockSignals(False)
+        self.spin_merge_tol.blockSignals(True)
+        self.spin_merge_tol.setValue(int(config.merge_tolerance_px))
+        self.spin_merge_tol.blockSignals(False)
+        # 清除空时间：判定阈值 + 保留间隔（下限跟随双击判定窗口动态抬升）
+        self.spin_idle_keep.blockSignals(True)
+        self.spin_idle_keep.setRange(config.merge_gap_ms + 20, 5000)
+        self.spin_idle_keep.setValue(int(config.idle_gap_keep_ms))
+        self.spin_idle_keep.blockSignals(False)
+        self.spin_idle_threshold.blockSignals(True)
+        self.spin_idle_threshold.setValue(int(config.idle_gap_threshold_ms))
+        self.spin_idle_threshold.blockSignals(False)
         player = config.get("player", {}) or {}
         self.spin_interval.setValue(int(player.get("move_min_interval_ms", 50)))
         self.spin_distance.setValue(int(player.get("move_min_distance_px", 2)))
@@ -623,6 +732,23 @@ class SettingsPage(QWidget):
         """智能合并开关立即生效：主窗口会按新开关重算步骤列表。"""
         self.merge_changed.emit(self.chk_merge_combo.isChecked(),
                                 self.chk_merge_multi.isChecked())
+
+    def _emit_merge_thresholds(self, _value: int = 0) -> None:
+        """双击判定窗口 / 坐标容差改动立即生效（同样重算步骤列表）。"""
+        # 判定窗口变了，「清除后保留间隔」的下限（判定窗口 + 20ms）也要跟着走
+        self.spin_idle_keep.setRange(int(self.spin_merge_gap.value()) + 20, 5000)
+        self.merge_thresholds_changed.emit(int(self.spin_merge_gap.value()),
+                                           int(self.spin_merge_tol.value()))
+
+    def _emit_idle_gap(self, _value: int = 0) -> None:
+        """「空时间判定阈值 / 清除后保留间隔」改动：立即写盘（不影响当前列表）。"""
+        self.idle_gap_changed.emit(int(self.spin_idle_threshold.value()),
+                                   int(self.spin_idle_keep.value()))
+
+    def _use_system_double_click(self) -> None:
+        """「取系统双击速度」：读控制面板的值填进判定窗口。"""
+        ms = system_double_click_ms()
+        self.spin_merge_gap.setValue(ms)   # valueChanged 会触发保存与重算
 
     def load_hotkeys(self, hotkeys: dict[str, str]) -> None:
         """只更新热键输入框（保存前同步用，不影响其它选项）。"""
