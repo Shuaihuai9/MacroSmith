@@ -8,6 +8,9 @@ dist/
 # 忽略安装包产物（保留 installer/ 里的脚本，但忽略它的输出目录）
 installer/Output/
 output/
+# Nuitka 构建产物与发布压缩包：都是构建生成的东西，不入库
+build_nuitka/
+release_src/
 
 # 内部打包发布文档（本地保留，不入库）
 installer/打包发布步骤.md
